@@ -312,7 +312,14 @@ function trackProgress(taskId, taskElement) {
   // 保存定时器 ID
   const intervalId = setInterval(async () => {
     try {
-      const response = await fetch(`/progress/${taskId}`);
+      // 获取 token 并添加认证头
+      const token = localStorage.getItem('token');
+      const headers = {};
+      if (token) {
+        headers['Authorization'] = 'Bearer ' + token;
+      }
+      
+      const response = await fetch(`/progress/${taskId}`, { headers });
       if (!response.ok) throw new Error('获取进度失败');
       
       const progress = await response.json();
@@ -543,7 +550,7 @@ async function loadHistory() {
           });
 
           if (!response.ok) {
-            const errorData = await response.json();
+            const errorData = await response.json().catch(() => ({ error: '删除失败' }));
             throw new Error(errorData.error || '删除失败');
           }
           
@@ -585,8 +592,21 @@ function bindCancelTaskEvent(taskId, cancelBtn) {
     // 确认取消逻辑
     const confirmCancel = async () => {
       try {
-        const response = await fetch(`/cancel-download/${taskId}`, { method: 'DELETE' });
-        if (!response.ok) throw new Error('取消失败');
+        // 获取 token 并添加认证头
+        const token = localStorage.getItem('token');
+        const headers = {};
+        if (token) {
+          headers['Authorization'] = 'Bearer ' + token;
+        }
+        
+        const response = await fetch(`/cancel-download/${taskId}`, { 
+          method: 'DELETE',
+          headers: headers
+        });
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({ error: '取消失败' }));
+          throw new Error(errorData.error || '取消失败');
+        }
         
         // 清理前端状态
         const task = activeTasks.get(taskId);
@@ -610,6 +630,7 @@ function bindCancelTaskEvent(taskId, cancelBtn) {
         
         showToast('任务已取消', 'warning');
       } catch (error) {
+        console.error('取消失败:', error);
         showToast(`取消失败：${error.message}`, 'error');
       }
       modal.hide();
