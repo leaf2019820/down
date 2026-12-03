@@ -1,0 +1,27 @@
+# 使用外部数据库的覆盖配置
+#
+#   1. 在 .env 中配置：
+#        DB_HOST=你的数据库地址
+#        DB_PORT=3306
+#        DB_USER=root
+#        DB_PASSWORD=你的密码
+#        DB_NAME=down
+#
+#   2. 启动（不会启动内置 mysql）：
+#        docker compose -f docker-compose.yml -f docker-compose.external-db.yml up -d
+#
+# 原理：这里用 profiles 把内置 mysql 关掉，并把 app 的端口/环境指向外部库。
+#       compose 的 depends_on 指向未启用的 profile 服务时会自动忽略，
+#       因此不需要 !reset 这类新版本语法。
+
+services:
+  mysql:
+    profiles: ["disabled"]
+
+  app:
+    environment:
+      DB_HOST: ${DB_HOST:?请先设置 DB_HOST}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:-root}
+      DB_PASSWORD: ${DB_PASSWORD:?请先设置 DB_PASSWORD}
+      DB_NAME: ${DB_NAME:-down}

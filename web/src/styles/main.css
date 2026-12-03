@@ -1,0 +1,500 @@
+/* ==================== 设计令牌 ==================== */
+/* ==========================================================
+   主题：白瓷玻璃（A）
+   浅色为默认；深色通过 [data-theme='dark'] 覆盖同一组语义变量。
+   ========================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* ----- 品牌色 ----- */
+  --blue: #2563eb;
+  --blue-deep: #1d4ed8;
+  --blue-light: #60a5fa;
+  --blue-soft: rgba(37, 99, 235, 0.09);
+  --blue-soft-strong: rgba(37, 99, 235, 0.16);
+
+  /* ----- 文字 ----- */
+  --ink: #0f172a;
+  --body-text: #475569;
+  --muted-text: #8b9bb0;
+  --faint-text: #aab8c9;
+
+  /* 语义别名（旧代码大量引用，保留兼容） */
+  --color-text: var(--ink);
+  --color-text-muted: var(--body-text);
+  --color-text-faint: var(--muted-text);
+  --color-primary: var(--blue);
+  --color-primary-deep: var(--blue-deep);
+  --color-primary-soft: var(--blue-soft);
+  --color-accent: var(--blue-light);
+  --color-success: #10b981;
+  --color-warning: #d97706;
+  --color-danger: #dc2626;
+
+  /* ----- 表面与描边 ----- */
+  --line: rgba(15, 23, 42, 0.09);
+  --line-strong: rgba(15, 23, 42, 0.14);
+  --panel-solid: #ffffff;
+  --panel-muted: #f7f9fc;
+  --field-bg: #f7f9fc;
+
+  /* 玻璃面板 */
+  /* 卡片底色调实：去掉全屏遮罩后，可读性完全由卡片白度承担。
+     半透明只保留一点点，让人能察觉后面有照片，但不干扰阅读。 */
+  --glass-bg: rgba(255, 255, 255, 0.93);
+  --glass-bg-strong: rgba(255, 255, 255, 0.97);
+  --glass-bg-soft: rgba(255, 255, 255, 0.86);
+  --glass-border: rgba(255, 255, 255, 0.9);
+  --glass-border-strong: rgba(255, 255, 255, 1);
+  --glass-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 12px 32px -16px rgba(15, 23, 42, 0.28);
+  --glass-blur: 18px;
+  --glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, transparent 55%);
+
+  /* 遮罩：白色雾化，把插画压成"带颜色的光" */
+  --scrim: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.9) 0%,
+    rgba(248, 250, 253, 0.86) 40%,
+    rgba(255, 255, 255, 0.94) 100%
+  );
+  --scrim-filter: blur(3px) saturate(0.9);
+
+  /* 进度条 */
+  --bar-track: rgba(15, 23, 42, 0.07);
+  --bar-fill: linear-gradient(90deg, #60a5fa, #2563eb);
+  --bar-fill-done: #10b981;
+
+  /* 圆角 */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --font-xs: 12px;
+  --font-sm: 13px;
+  --font-md: 14px;
+  --font-lg: 18px;
+  --font-xl: 24px;
+}
+
+/* ==================== 深色模式 ==================== */
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --blue: #60a5fa;
+  --blue-deep: #3b82f6;
+  --blue-light: #93c5fd;
+  --blue-soft: rgba(96, 165, 250, 0.14);
+  --blue-soft-strong: rgba(96, 165, 250, 0.24);
+
+  --ink: #e8eef8;
+  --body-text: #b3c0d4;
+  --muted-text: #8394ab;
+  --faint-text: #6b7c93;
+
+  --line: rgba(180, 200, 235, 0.14);
+  --line-strong: rgba(180, 200, 235, 0.24);
+  --panel-solid: #151a28;
+  --panel-muted: #1a2030;
+  --field-bg: rgba(9, 13, 24, 0.55);
+
+  --glass-bg: rgba(21, 26, 40, 0.78);
+  --glass-bg-strong: rgba(26, 32, 48, 0.9);
+  --glass-bg-soft: rgba(21, 26, 40, 0.55);
+  --glass-border: rgba(180, 200, 235, 0.16);
+  --glass-border-strong: rgba(180, 200, 235, 0.28);
+  --glass-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 14px 40px -18px rgba(0, 0, 0, 0.8);
+  --glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, transparent 55%);
+
+  --scrim: linear-gradient(
+    180deg,
+    rgba(8, 11, 20, 0.82) 0%,
+    rgba(8, 11, 20, 0.72) 40%,
+    rgba(8, 11, 20, 0.88) 100%
+  );
+  --scrim-filter: blur(6px) saturate(0.85);
+
+  --bar-track: rgba(180, 200, 235, 0.12);
+  --bar-fill: linear-gradient(90deg, #3b82f6, #60a5fa);
+  --bar-fill-done: #34d399;
+
+  /* 别名必须在深色块里重新声明：
+     :root 中的 var() 在解析时已绑定旧值，不会随变量覆盖而更新。 */
+  --color-text: #e8eef8;
+  --color-text-muted: #b3c0d4;
+  --color-text-faint: #8394ab;
+  --color-primary: #60a5fa;
+  --color-primary-deep: #3b82f6;
+  --color-primary-soft: rgba(96, 165, 250, 0.14);
+  --color-accent: #93c5fd;
+  --color-success: #34d399;
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  min-height: 100%;
+}
+
+body {
+  font-family: 'PingFang SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: var(--body-text);
+  font-size: var(--font-md);
+  line-height: 1.6;
+  overflow-x: hidden;
+
+  /* 背景图：Vite 把 public/ 下的资源原样复制到产物根目录 */
+  background-color: #eef1f7;
+  background-image: url('/bg.jpg');
+  background-size: cover;
+  background-position: center top;
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+
+  transition: color 0.25s ease;
+}
+
+/* 不使用全屏遮罩：背景照片按原样显示。
+   可读性由卡片自身的底色保证，而不是蒙一层半透明。 */
+
+a {
+  color: var(--blue);
+  text-decoration: none;
+  transition: color 0.18s ease;
+}
+
+a:hover {
+  color: var(--blue-deep);
+}
+
+/* ==================== 玻璃面板 ==================== */
+.glass {
+  position: relative;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.1);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.1);
+  box-shadow: var(--glass-shadow);
+  transition: background 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.glass-soft {
+  background: var(--glass-bg-soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.glass-hover {
+  transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+}
+
+.glass-hover:hover {
+  border-color: var(--line-strong);
+  background: var(--glass-bg-strong);
+}
+
+/* ==================== 按钮 ==================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: 8px 16px;
+  font-size: var(--font-sm);
+  font-family: inherit;
+  font-weight: 500;
+  color: var(--body-text);
+  background: var(--panel-solid);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--panel-muted);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 4px 14px -5px rgba(37, 99, 235, 0.55);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--blue-deep);
+  border-color: var(--blue-deep);
+  color: #ffffff;
+  box-shadow: 0 6px 18px -5px rgba(37, 99, 235, 0.65);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted-text);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--blue-soft);
+  color: var(--blue);
+  border-color: transparent;
+}
+
+.btn-sm {
+  padding: 5px 11px;
+  font-size: var(--font-xs);
+  border-radius: var(--radius-xs);
+}
+
+.btn-danger {
+  color: var(--color-danger);
+  border-color: rgba(220, 38, 38, 0.28);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.07);
+  border-color: rgba(220, 38, 38, 0.5);
+  color: var(--color-danger);
+}
+
+/* ==================== 表单 ==================== */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.field label {
+  font-size: var(--font-xs);
+  letter-spacing: 0.3px;
+  color: var(--body-text);
+}
+
+.input,
+textarea.input,
+select.input {
+  width: 100%;
+  padding: 9px 12px;
+  font-size: var(--font-sm);
+  font-family: inherit;
+  color: var(--ink);
+  background: var(--field-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  outline: none;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+}
+
+.input::placeholder {
+  color: var(--faint-text);
+}
+
+.input:hover:not(:focus) {
+  border-color: var(--line-strong);
+}
+
+.input:focus {
+  border-color: var(--blue);
+  background: var(--panel-solid);
+  box-shadow: 0 0 0 3px var(--blue-soft);
+}
+
+textarea.input {
+  resize: vertical;
+  min-height: 96px;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: var(--font-xs);
+  line-height: 1.7;
+}
+
+/* 原生下拉：浅色主题下用白底深字 */
+select.input option {
+  background-color: var(--panel-solid);
+  color: var(--ink);
+}
+
+/* ==================== 进度条 ==================== */
+.progress-track {
+  width: 100%;
+  height: 5px;
+  background: var(--bar-track);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--bar-fill);
+  border-radius: 999px;
+  transition: width 0.4s ease;
+}
+
+/* ==================== 状态徽标 ==================== */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  font-size: var(--font-xs);
+  letter-spacing: 0.2px;
+  border-radius: var(--radius-xs);
+  background: var(--panel-muted);
+  border: 1px solid var(--line);
+  color: var(--body-text);
+  white-space: nowrap;
+}
+
+.badge.completed { color: var(--color-success); border-color: rgba(16, 185, 129, 0.3); background: rgba(16, 185, 129, 0.08); }
+.badge.failed { color: var(--color-danger); border-color: rgba(220, 38, 38, 0.28); background: rgba(220, 38, 38, 0.07); }
+.badge.paused { color: var(--color-warning); border-color: rgba(217, 119, 6, 0.28); background: rgba(217, 119, 6, 0.08); }
+.badge.downloading,
+.badge.queued { color: var(--blue); border-color: rgba(37, 99, 235, 0.26); background: var(--blue-soft); }
+
+/* ==================== 滚动条 ==================== */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 6px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-text);
+  background-clip: content-box;
+}
+
+/* ==================== 布局工具 ==================== */
+.container {
+  width: min(1240px, 94vw);
+  margin: 0 auto;
+}
+
+.row {
+  display: flex;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.muted {
+  color: var(--color-text-muted);
+  font-size: var(--font-sm);
+}
+
+.empty {
+  padding: var(--space-6);
+  text-align: center;
+  color: var(--color-text-muted);
+  font-size: var(--font-sm);
+}
+
+/* 淡入动画 */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.fade-up {
+  animation: fadeUp 0.35s ease both;
+}
+
+@media (max-width: 768px) {
+  .container {
+    width: 94vw;
+  }
+  .row {
+    flex-direction: column;
+  }
+}
+
+/* ==================== 原生控件修复 ==================== */
+/* 关键：select 的文字是浅色，但浏览器原生 option 列表默认白底，
+   必须显式指定 option 的背景与文字色，否则出现"白底白字"。 */
+select.input {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--color-text-muted) 50%),
+                    linear-gradient(135deg, var(--color-text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 18px) calc(50% - 2px), calc(100% - 12px) calc(50% - 2px);
+  background-size: 6px 6px, 6px 6px;
+  background-repeat: no-repeat;
+  padding-right: 34px;
+  cursor: pointer;
+}
+
+select.input option,
+select.input optgroup {
+  background-color: #1b2140;
+  color: #f0f5ff;
+}
+
+select.input option:checked,
+select.input option:hover {
+  background-color: #2c3a6b;
+  color: #ffffff;
+}
+
+/* 让自定义箭头的两层渐变不被 select 自身背景覆盖 */
+select.input:focus {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+/* ==================== 表单对齐修复 ==================== */
+/* 网格内不再拉伸，避免 label 多行时 input 高低不齐 */
+.grid {
+  align-items: start;
+}
+
+/* label 预留两行高度，长标题换行后同排输入框依然对齐 */
+.field label {
+  min-height: 2.6em;
+  align-items: flex-start;
+  line-height: 1.3;
+}
+
+.field {
+  justify-content: flex-start;
+}

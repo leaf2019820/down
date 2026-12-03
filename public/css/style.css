@@ -401,27 +401,12 @@
     white-space: nowrap;
   }
   
-  /* 状态文本颜色区分 */
-  .history-item p:nth-child(3) {  /* 第三条是状态文本 */
-    font-weight: 500;
-  }
-  
-  /* 完成状态：绿色 */
-  .history-item p:nth-child(3):contains("下载完成") {
-    color: #22c55e;
-  }
-  
-  /* 失败状态：红色 */
-  .history-item p:nth-child(3):contains("下载失败") {
-    color: #ef4444;
-  }
-  
-  /* 异常状态：橙色 */
-  .history-item p:nth-child(3):contains("下载异常") {
-    color: #f59e0b;
-  }
-  
-  .copyright {
+  /* 状态文本颜色区分（按 class 着色，原 :contains() 不是合法 CSS） */
+.history-item p.status,
+.history-info p.status {
+  font-weight: 500;
+}
+.copyright {
     background: #1e293b;
     padding: 1.25rem 0;
     margin-top: auto;
@@ -498,50 +483,20 @@
       font-size: 0.8rem;
     }
   }
-  
   /* -------------------- 公共组件样式（保持功能） -------------------- */
   .delete-modal, .input-alert-modal {
-    /* 确保新增的取消模态框与删除模态框样式一致 */
-    .delete-modal {
-      display: none;
-      position: fixed;
-      top: 0;
-      left: 0;
-      z-index: 1000;
-      width: 100%;
-      height: 100%;
-      background: rgba(0, 0, 0, 0.5);
-      justify-content: center;
-      align-items: center;
-    }
-    
-    .delete-modal-content {
-      background: white;
-      padding: 2rem;
-      border-radius: var(--radius-md);
-      min-width: 300px;
-      box-shadow: 0 4px 24px rgba(0, 0, 0, 0.1);
-    }
-    
-    .delete-modal-actions {
-      display: flex;
-      gap: 1rem;
-      justify-content: flex-end;
-      margin-top: 1.5rem;
-    }
     display: none;
     position: fixed;
     top: 0;
     left: 0;
     width: 100%;
-    height: 60%;
+    height: 100%;
     background: rgba(30, 41, 59, 0.6);
     justify-content: center;
     align-items: center;
     z-index: 1000;
     padding: 1rem;
   }
-  
   .delete-modal-content, .input-alert-modal-content {
     background: white;
     padding: 1.5rem;
@@ -1173,7 +1128,7 @@
   
   /* 使用说明卡片样式 */
   .card:has(.usage-steps) {
-    height: 660px !important;
+    height: 680px !important;
     display: flex;
     flex-direction: column;
   }
@@ -1187,9 +1142,23 @@
     overflow-y: auto;
   }
   
+  /* 输入区域卡片样式 */
+  .card:has(#urlInput) {
+    height: 200px !important;
+    display: flex;
+    flex-direction: column;
+  }
+  
+  .card:has(#urlInput) .card-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  
   /* 当前任务卡片样式 */
   .card:has(#activeTasksList) {
-    height: 533px !important;
+    height: 456px !important;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1207,7 +1176,7 @@
     overflow: hidden;
     padding: 0;
     position: relative;
-    height: calc(450px - 57px); /* 卡片总高度减去头部高度 */
+    height: calc(456px - 57px); /* 卡片总高度减去头部高度 */
   }
   
   /* 当前任务列表样式 */
@@ -1271,18 +1240,34 @@
   
   /* 响应式调整 */
   @media (max-width: 768px) {
+    .card:has(.usage-steps) {
+      height: 500px !important;
+    }
+    
+    .card:has(#urlInput) {
+      height: 150px !important;
+    }
+    
     .card:has(#activeTasksList) {
-      height: 400px !important;
+      height: 326px !important;
     }
     
     .card:has(#activeTasksList) .card-body {
-      height: calc(400px - 57px);
+      height: calc(326px - 57px);
+    }
+    
+    .card:has(#historyList) {
+      height: 500px !important;
+    }
+    
+    .card:has(#historyList) .card-body {
+      height: calc(500px - 57px);
     }
   }
   
   /* 下载记录卡片样式 */
   .card:has(#historyList) {
-    height: 760px !important;
+    height: 680px !important;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1300,7 +1285,7 @@
     overflow: hidden;
     padding: 0;
     position: relative;
-    height: calc(450px - 57px);
+    height: calc(680px - 57px);
   }
   
   /* 历史记录列表样式 */
@@ -1356,11 +1341,11 @@
   /* 响应式调整 */
   @media (max-width: 768px) {
     .card:has(#historyList) {
-      height: 400px;
+      height: 500px !important;
     }
     
     .card:has(#historyList) .card-body {
-      height: calc(400px - 57px);
+      height: calc(500px - 57px);
     }
   }
   
@@ -1530,4 +1515,125 @@ a:hover {
 .strength-strong {
     background-color: #198754;
     width: 100%;
+}
+
+/* -------------------- 系统状态栏样式 -------------------- */
+.system-status-bar {
+    background: rgba(248, 249, 250, 0.98) !important;
+    backdrop-filter: blur(5px);
+    border-top: 1px solid rgba(0,0,0,.08);
+    box-shadow: 0 -2px 8px rgba(0,0,0,0.05);
+    margin-top: auto;
+    flex-shrink: 0;
+}
+
+.status-item {
+    padding: 0.25rem 0;
+    font-size: 0.9rem;
+    transition: all 0.3s ease;
+    cursor: default;
+}
+
+.status-item:hover {
+    transform: translateY(-1px);
+}
+
+.status-item i {
+    font-size: 1.1rem;
+    width: 20px;
+    text-align: center;
+}
+
+.status-text {
+    color: #495057;
+    font-weight: 500;
+}
+
+.status-text .fw-bold {
+    color: #212529;
+    font-size: 1rem;
+}
+
+.status-text .fw-bold small {
+    font-weight: 400;
+    font-size: 0.8rem;
+    color: #6c757d !important;
+    margin-left: 0.25rem;
+}
+
+.status-detail {
+    display: flex;
+    align-items: center;
+    padding: 0.25rem 0;
+}
+
+.status-detail small {
+    font-size: 0.85rem;
+    color: #6c757d;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+/* 状态值颜色样式 */
+#cpu-usage.high { color: #dc3545 !important; }
+#cpu-usage.medium { color: #ffc107 !important; }
+#cpu-usage.low { color: #198754 !important; }
+
+#memory-usage.high { color: #dc3545 !important; }
+#memory-usage.medium { color: #ffc107 !important; }
+#memory-usage.low { color: #198754 !important; }
+
+#disk-usage.high { color: #dc3545 !important; }
+#disk-usage.medium { color: #ffc107 !important; }
+#disk-usage.low { color: #198754 !important; }
+
+/* 动态状态指示器 */
+.status-indicator {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-left: 0.5rem;
+    animation: pulse 2s infinite;
+}
+
+.status-indicator.online { background-color: #22c55e; }
+.status-indicator.warning { background-color: #f59e0b; }
+.status-indicator.error { background-color: #ef4444; }
+
+@keyframes pulse {
+    0% { opacity: 1; }
+    50% { opacity: 0.5; }
+    100% { opacity: 1; }
+}
+
+/* 页脚地理位置样式 */
+#footer-location {
+    color: #6c757d;
+}
+
+#footer-location i {
+    color: #28a745;
+}
+
+/* 响应式调整 */
+@media (max-width: 576px) {
+    .system-status-bar .container-fluid {
+        padding-left: 0.75rem;
+        padding-right: 0.75rem;
+    }
+    
+    .status-item {
+        font-size: 0.85rem;
+    }
+    
+    .status-item i {
+        font-size: 1rem;
+        width: 18px;
+    }
+    
+    .status-text .fw-bold {
+        font-size: 0.9rem;
+    }
 } 

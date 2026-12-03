@@ -30,7 +30,7 @@
                         </a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link d-flex align-items-center text-dark" href="https://rxstore24.cc/" target="_blank">
+                        <a class="nav-link d-flex align-items-center text-dark" href="https://rxleaf.cn/" target="_blank">
                             <i class="fas fa-link me-1 text-primary"></i>小小若溪
                         </a>
                     </li>
@@ -90,16 +90,16 @@
                                     <i class="fas fa-shield-alt me-2"></i>验证码
                                 </label>
                                 <input type="text" class="form-control" id="verifyCode" required 
-                                    maxlength="6" pattern="\d{6}" placeholder="请输入6位数字验证码">
-                                <div class="form-text">验证码5分钟内有效</div>
+                                    maxlength="6" pattern="\d{6}" inputmode="numeric" placeholder="请输入6位数字验证码">
+                                <div class="form-text">验证码 10 分钟内有效</div>
                             </div>
                             <div class="mb-3">
                                 <label for="password" class="form-label">
                                     <i class="fas fa-lock me-2"></i>密码
                                 </label>
                                 <input type="password" class="form-control" id="password" required 
-                                    minlength="6" pattern="^(?=.*[A-Za-z])(?=.*\d)[A-Za-z\d]{6,}$">
-                                <div class="form-text">密码至少6位，必须包含字母和数字</div>
+                                    minlength="8" maxlength="72" pattern="^(?=.*[A-Za-z])(?=.*\d).{8,72}$">
+                                <div class="form-text">密码至少 8 位，必须同时包含字母和数字</div>
                             </div>
                             <div class="mb-3">
                                 <label for="confirmPassword" class="form-label">

@@ -1,12 +1,15 @@
 package download
 
 import (
-	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,1251 +17,1496 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/downloader/internal/config"
 	"github.com/downloader/internal/db"
+	"github.com/downloader/internal/safeurl"
+	"github.com/downloader/internal/storage"
 	"github.com/google/uuid"
 )
 
-// 进度信息
+var (
+	ErrTaskNotFound = errors.New("任务不存在")
+	ErrCancelled    = errors.New("任务已取消")
+	ErrPaused       = errors.New("任务已暂停")
+	ErrTooLarge     = errors.New("文件超过最大允许大小")
+	ErrQueueFull    = errors.New("等待队列已满，请稍后再试")
+)
+
+// ProgressInfo 进度信息
 type ProgressInfo struct {
 	Percent     int       `json:"percent"`
-	Speed       float64   `json:"speed"` // MB/s
+	Speed       float64   `json:"speed"`
 	Total       int64     `json:"total"`
 	Loaded      int64     `json:"loaded"`
 	Status      string    `json:"status"`
+	Error       string    `json:"error,omitempty"`
 	LastUpdated time.Time `json:"last_updated"`
+
+	// 断点续传可见性
+	Resumable  bool   `json:"resumable"`   // 该任务支持续传
+	ResumeFrom int64  `json:"resume_from"` // 本次恢复的起始字节
+	TaskID     string `json:"task_id,omitempty"`
 }
 
-// 任务管理器
-type TaskManager struct {
-	Tasks     map[string]*DownloadTask
-	mutex     sync.RWMutex
-	config    *config.Config
-	callbacks map[string][]chan ProgressInfo
-	stopChan  chan struct{} // 用于停止监控
-}
-
-// 下载任务
+// DownloadTask 运行中的任务
 type DownloadTask struct {
-	ID           string
-	URL          string
-	TempFilePath string
-	FinalPath    string
-	FileName     string
-	UserID       *uint
-	Progress     *ProgressInfo
-	cancelChan   chan struct{}
-	finished     bool
-	startTime    time.Time // 任务开始时间
-	processing   bool      // 是否正在处理完成
+	ID       string
+	URL      string
+	FileName string
+	UserID   *uint
+
+	progressMu sync.RWMutex
+	progress   ProgressInfo
+
+	pauseChan  chan struct{}
+	resumeChan chan struct{}
+	cancelChan chan struct{}
+	stateOnce  sync.Once
+	stateMu    sync.Mutex
+	state      string // running | paused | cancelled
+
+	finished   bool
+	finishOnce sync.Once
+
+	startTime time.Time
+
+	// 断点续传
+	resumeFrom int64
+	tmpPath    string
+
+	// 进度落库节流
+	lastPersist time.Time
 }
 
-var (
-	manager *TaskManager
-)
+// TaskManager 任务管理器
+type TaskManager struct {
+	Tasks    map[string]*DownloadTask
+	mutex    sync.RWMutex
+	config   *config.Config
+	policy   safeurl.Policy
+	client   *http.Client
+	stopChan chan struct{}
+	stopOnce sync.Once
+
+	// 调度
+	sem     chan struct{} // 全局并发信号量
+	queueMu sync.Mutex
+	queue   []string // 排队中的任务 ID
+
+	// 进度事件订阅（SSE）
+	subMu sync.RWMutex
+	subs  map[int]chan ProgressInfo
+	subID int
+
+	// 预留的文件名（本地存储时防止并发覆盖）
+	reserved  map[string]string
+	reserveMu sync.Mutex
+}
+
+var manager *TaskManager
 
 // InitDownloader 初始化下载管理器
 func InitDownloader(cfg *config.Config) {
-	manager = &TaskManager{
-		Tasks:     make(map[string]*DownloadTask),
-		config:    cfg,
-		callbacks: make(map[string][]chan ProgressInfo),
-		stopChan:  make(chan struct{}),
+	policy := safeurl.Policy{
+		AllowPrivateAddress: cfg.Security.AllowPrivateIPDownload,
+		AllowedHosts:        cfg.Security.AllowedHosts,
+		Timeout:             30 * time.Minute,
+		MaxRedirects:        5,
 	}
 
-	// 清理临时文件
+	maxGlobal := db.GetSettingInt("max_global_downloads", 10)
+	if maxGlobal <= 0 {
+		maxGlobal = 10
+	}
+
+	manager = &TaskManager{
+		Tasks:    make(map[string]*DownloadTask),
+		config:   cfg,
+		policy:   policy,
+		client:   safeurl.NewHTTPClient(policy),
+		stopChan: make(chan struct{}),
+		sem:      make(chan struct{}, maxGlobal),
+		queue:    make([]string, 0),
+		subs:     make(map[int]chan ProgressInfo),
+		reserved: make(map[string]string),
+	}
+
+	// 应用全局限速设置
+	SetGlobalSpeed(db.GetSettingInt("max_speed_mbps", 0))
+
 	go cleanupTempFiles(cfg.Paths.TempDir)
-	
-	// 启动任务监控
 	go manager.monitorTasks()
+	go manager.recoverInterrupted()
 }
 
-// StartDownload 开始一个下载任务
-func StartDownload(url string, userID *uint) (string, string, error) {
-	// 生成唯一任务ID
-	taskID := uuid.New().String()
-	
-	// 记录开始创建任务的详细信息
-	if userID == nil {
-		log.Printf("开始创建下载任务 [%s]: 匿名用户, URL=%s", taskID, url)
-	} else {
-		log.Printf("开始创建下载任务 [%s]: 用户ID=%v (类型=%T, 地址=%p), URL=%s", 
-			taskID, *userID, *userID, userID, url)
+// Policy 对外暴露 URL 策略
+func Policy() safeurl.Policy {
+	if manager == nil {
+		return safeurl.Policy{Timeout: 30 * time.Minute, MaxRedirects: 5}
 	}
-	
-	// 从URL中提取文件名
-	originalFilename := getFilenameFromURL(url)
-	if originalFilename == "" {
-		originalFilename = fmt.Sprintf("file-%s", taskID[:8])
+	return manager.policy
+}
+
+// AllowAnonymous 是否允许匿名下载
+func AllowAnonymous() bool {
+	if manager == nil {
+		return true
 	}
-	
-	// 创建临时文件路径
-	tempFilePath := filepath.Join(manager.config.Paths.TempDir, taskID)
-	
-	// 确定最终文件存储位置
-	var finalPath, finalDir, uniqueFilename string
-	if userID != nil {
-		// 已登录用户
-		var user db.User
-		if result := db.DB.First(&user, *userID); result.Error != nil {
-			log.Printf("用户查询失败: ID=%v, 错误=%v", *userID, result.Error)
-			return "", "", fmt.Errorf("用户不存在")
+	return manager.config.Security.AllowAnonymousDownload
+}
+
+// ActiveTaskCount 运行中任务数
+func ActiveTaskCount() int {
+	if manager == nil {
+		return 0
+	}
+	manager.mutex.RLock()
+	defer manager.mutex.RUnlock()
+	count := 0
+	for _, t := range manager.Tasks {
+		t.stateMu.Lock()
+		if t.state == "running" {
+			count++
 		}
-		
-		log.Printf("查找到用户: ID=%v, Email=%v, Username=%v", user.ID, user.Email, user.Username)
-		
-		// 用户目录
-		finalDir = filepath.Join(manager.config.Paths.UserDir, user.Username)
-		os.MkdirAll(finalDir, 0755)
-		
-		// 生成唯一文件名
-		uniqueFilename = getUniqueFilename(finalDir, originalFilename, taskID)
-		finalPath = filepath.Join(finalDir, uniqueFilename)
-		
-		log.Printf("已登录用户下载: 用户=%v, 存储目录=%s, 文件名=%s, 完整路径=%s", 
-			user.Username, finalDir, uniqueFilename, finalPath)
-	} else {
-		// 未登录用户
-		finalDir = manager.config.Paths.DownloadDir
-		uniqueFilename = getUniqueFilename(finalDir, originalFilename, "")
-		finalPath = filepath.Join(finalDir, uniqueFilename)
-		
-		log.Printf("匿名用户下载: 存储目录=%s, 文件名=%s, 完整路径=%s", 
-			finalDir, uniqueFilename, finalPath)
+		t.stateMu.Unlock()
 	}
-	
-	// 创建任务记录
+	return count
+}
+
+// QueuedCount 排队任务数
+func QueuedCount() int {
+	if manager == nil {
+		return 0
+	}
+	manager.queueMu.Lock()
+	defer manager.queueMu.Unlock()
+	return len(manager.queue)
+}
+
+// ==================== 事件订阅（SSE） ====================
+
+// Subscribe 订阅进度事件
+func Subscribe() (int, chan ProgressInfo) {
+	if manager == nil {
+		return 0, nil
+	}
+	manager.subMu.Lock()
+	defer manager.subMu.Unlock()
+	manager.subID++
+	id := manager.subID
+	ch := make(chan ProgressInfo, 32)
+	manager.subs[id] = ch
+	return id, ch
+}
+
+// Unsubscribe 取消订阅
+func Unsubscribe(id int) {
+	if manager == nil {
+		return
+	}
+	manager.subMu.Lock()
+	defer manager.subMu.Unlock()
+	if ch, ok := manager.subs[id]; ok {
+		close(ch)
+		delete(manager.subs, id)
+	}
+}
+
+func (task *DownloadTask) publish(progress ProgressInfo) {
+	progress.LastUpdated = time.Now()
+	task.progressMu.Lock()
+	task.progress = progress
+	task.progressMu.Unlock()
+
+	// 节流写库：SSE 推送是实时的，但数据库只需每秒落一次，
+	// 否则前端刷新页面后看到的进度永远是 0。
+	task.persistProgress(progress)
+
+	manager.subMu.RLock()
+	subs := make([]chan ProgressInfo, 0, len(manager.subs))
+	for _, ch := range manager.subs {
+		subs = append(subs, ch)
+	}
+	manager.subMu.RUnlock()
+
+	event := progress
+	event.Error = progress.Error
+	for _, ch := range subs {
+		select {
+		case ch <- event:
+		default:
+		}
+	}
+}
+
+// persistProgress 把进度写入数据库，最多每秒一次
+func (task *DownloadTask) persistProgress(p ProgressInfo) {
+	now := time.Now()
+	if now.Sub(task.lastPersist) < time.Second && p.Percent < 100 {
+		return
+	}
+	task.lastPersist = now
+
+	updates := map[string]interface{}{
+		"progress":   p.Percent,
+		"speed":      p.Speed,
+		"file_size":  p.Total,
+		"downloaded": p.Loaded,
+	}
+	// p.Status 是 SSE 用的英文码（queued/downloading/...），
+	// 数据库存的是中文常量，必须转换后再写，否则状态会变成英文，
+	// 导致 mapStatus 匹配不上、前端全部显示成"下载中"。
+	if dbStatus := toDBStatus(p.Status); dbStatus != "" {
+		updates["status"] = dbStatus
+	}
+	if p.Error != "" {
+		updates["error_message"] = p.Error
+	}
+	if err := db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(updates).Error; err != nil {
+		log.Printf("[%s] 写入进度失败: %v", task.ID, err)
+	}
+}
+
+func (task *DownloadTask) snapshot() ProgressInfo {
+	task.progressMu.RLock()
+	defer task.progressMu.RUnlock()
+	return task.progress
+}
+
+// ==================== 任务创建 ====================
+
+// SourceInfo 记录下载请求的来源（审计用）
+type SourceInfo struct {
+	IP      string
+	UA      string
+	Referer string
+}
+
+// StartDownload 创建并调度一个下载任务
+func StartDownload(rawURL string, userID *uint, sources ...SourceInfo) (string, string, error) {
+	if manager == nil {
+		return "", "", errors.New("下载器未初始化")
+	}
+
+	parsed, err := safeurl.Normalize(rawURL, manager.policy)
+	if err != nil {
+		return "", "", err
+	}
+	normalizedURL := parsed.String()
+
+	taskID := uuid.New().String()
+	filename := getFilenameFromURL(normalizedURL)
+	if filename == "" {
+		filename = fmt.Sprintf("download-%s", taskID[:8])
+	}
+
+	// 配额检查
+	if userID != nil && !withinQuota(*userID) {
+		return "", "", errors.New("存储空间已用尽，请删除部分文件后重试")
+	}
+
 	task := &DownloadTask{
-		ID:           taskID,
-		URL:          url,
-		TempFilePath: tempFilePath,
-		FinalPath:    finalPath,
-		FileName:     uniqueFilename,
-		UserID:       userID,
-		Progress: &ProgressInfo{
-			Percent:     0,
-			Speed:       0,
-			Status:      "下载中",
-			LastUpdated: time.Now(),
-		},
+		ID:         taskID,
+		URL:        normalizedURL,
+		FileName:   filename,
+		UserID:     userID,
+		pauseChan:  make(chan struct{}, 1),
+		resumeChan: make(chan struct{}, 1),
 		cancelChan: make(chan struct{}),
+		state:      "queued",
 		startTime:  time.Now(),
+		tmpPath:    TempFilePath(taskID),
+		progress:   ProgressInfo{Status: "queued", LastUpdated: time.Now()},
 	}
-	
-	// 添加到管理器
+
 	manager.mutex.Lock()
 	manager.Tasks[taskID] = task
-	manager.callbacks[taskID] = []chan ProgressInfo{}
 	manager.mutex.Unlock()
-	
-	// 创建数据库记录
-	downloadTask := db.DownloadTask{
-		ID:               taskID,
-		URL:              url,
-		Filename:         uniqueFilename,
-		FilePath:         finalPath,
-		OriginalFilename: originalFilename,
-		Status:           "下载中",
-		Progress:         0,
+
+	var src SourceInfo
+	if len(sources) > 0 {
+		src = sources[0]
 	}
-	
-	if userID != nil {
-		downloadTask.UserID = userID
-		log.Printf("设置下载任务UserID: 值=%v, 指针地址=%p", *userID, userID)
-	} else {
-		log.Printf("下载任务未关联用户ID")
+
+	record := db.DownloadTask{
+		ID:        taskID,
+		UserID:    userID,
+		URL:       normalizedURL,
+		Filename:  filename,
+		Status:    db.StatusQueued,
+		ClientIP:  truncate(src.IP, 64),
+		UserAgent: truncate(src.UA, 255),
+		Referer:   truncate(src.Referer, 255),
 	}
-	
-	if err := db.DB.Create(&downloadTask).Error; err != nil {
-		log.Printf("创建下载记录失败: %v", err)
-		return "", "", fmt.Errorf("创建下载记录失败")
+	if err := db.DB.Create(&record).Error; err != nil {
+		manager.mutex.Lock()
+		delete(manager.Tasks, taskID)
+		manager.mutex.Unlock()
+		return "", "", fmt.Errorf("创建下载记录失败: %w", err)
 	}
-	
-	// 查询创建的任务以确认用户ID设置是否成功
-	var createdTask db.DownloadTask
-	if err := db.DB.Where("id = ?", taskID).First(&createdTask).Error; err != nil {
-		log.Printf("警告: 无法查询刚创建的任务: %v", err)
-	} else {
-		if createdTask.UserID == nil {
-			log.Printf("警告: 创建的任务UserID为nil")
-		} else {
-			log.Printf("已成功创建关联用户的任务: ID=%s, UserID=%v", taskID, *createdTask.UserID)
-		}
-	}
-	
-	// 开始下载任务
-	go task.download()
-	
-	return taskID, uniqueFilename, nil
+
+	manager.enqueue(taskID)
+	return taskID, filename, nil
 }
 
-// GetTaskProgress 获取任务进度
+// toDBStatus 把 SSE 的英文状态码转成数据库使用的中文常量。
+// 空字符串表示不更新状态（未知值时不覆盖）。
+func toDBStatus(code string) string {
+	switch code {
+	case "queued":
+		return db.StatusQueued
+	case "downloading":
+		return db.StatusDownloading
+	case "paused":
+		return db.StatusPaused
+	case "completed":
+		return db.StatusCompleted
+	case "failed":
+		return db.StatusFailed
+	case "cancelled":
+		return db.StatusCancelled
+	}
+	return ""
+}
+
+// truncate 按字节安全截断，避免超出列宽导致插入失败
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	// 按 rune 边界回退，避免截断出半个汉字
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// withinQuota 检查用户存储配额
+func withinQuota(userID uint) bool {
+	var user db.User
+	if err := db.DB.First(&user, userID).Error; err != nil {
+		return true
+	}
+	quotaMB := user.StorageQuota
+	if quotaMB <= 0 {
+		quotaMB = int64(db.GetSettingInt("default_storage_quota_mb", 0))
+	}
+	if quotaMB <= 0 {
+		return true // 不限
+	}
+
+	var used int64
+	db.DB.Model(&db.File{}).Where("user_id = ?", userID).
+		Select("COALESCE(SUM(size),0)").Scan(&used)
+
+	return used < quotaMB*1024*1024
+}
+
+// enqueue 加入调度队列
+func (m *TaskManager) enqueue(taskID string) {
+	m.queueMu.Lock()
+	m.queue = append(m.queue, taskID)
+	m.queueMu.Unlock()
+	m.dispatch()
+}
+
+// dispatch 尝试启动排队中的任务
+func (m *TaskManager) dispatch() {
+	for {
+		select {
+		case m.sem <- struct{}{}:
+		default:
+			return // 并发已满
+		}
+
+		m.queueMu.Lock()
+		if len(m.queue) == 0 {
+			m.queueMu.Unlock()
+			<-m.sem // 归还令牌
+			return
+		}
+		taskID := m.queue[0]
+		m.queue = m.queue[1:]
+		m.queueMu.Unlock()
+
+		m.mutex.RLock()
+		task, ok := m.Tasks[taskID]
+		m.mutex.RUnlock()
+
+		if !ok {
+			<-m.sem
+			continue
+		}
+
+		task.stateMu.Lock()
+		task.state = "running"
+		task.stateMu.Unlock()
+
+		go m.runTask(task)
+	}
+}
+
+// runTask 执行任务并在结束后释放信号量
+func (m *TaskManager) runTask(task *DownloadTask) {
+	defer func() {
+		<-m.sem
+		m.dispatch()
+	}()
+
+	task.download()
+}
+
+// ==================== 控制 ====================
+
+// PauseDownload 暂停任务
+func PauseDownload(taskID string) error {
+	manager.mutex.RLock()
+	task, exists := manager.Tasks[taskID]
+	manager.mutex.RUnlock()
+
+	if !exists {
+		var record db.DownloadTask
+		if err := db.DB.Where("id = ?", taskID).First(&record).Error; err != nil {
+			return ErrTaskNotFound
+		}
+		if record.Status == db.StatusQueued {
+			db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).Update("status", db.StatusPaused)
+			return nil
+		}
+		return errors.New("任务不在运行状态")
+	}
+
+	task.stateMu.Lock()
+	if task.state == "paused" {
+		task.stateMu.Unlock()
+		return nil
+	}
+	task.state = "paused"
+	task.stateMu.Unlock()
+
+	select {
+	case task.pauseChan <- struct{}{}:
+	default:
+	}
+
+	db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).Update("status", db.StatusPaused)
+	return nil
+}
+
+// ResumeDownload 恢复任务
+func ResumeDownload(taskID string) error {
+	manager.mutex.RLock()
+	task, exists := manager.Tasks[taskID]
+	manager.mutex.RUnlock()
+
+	var record db.DownloadTask
+	if err := db.DB.Where("id = ?", taskID).First(&record).Error; err != nil {
+		return ErrTaskNotFound
+	}
+
+	if !exists {
+		// 进程重启后的任务：从已下载字节续传
+		record.Status = db.StatusQueued
+		db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).
+			Updates(map[string]interface{}{"status": db.StatusQueued})
+		newTask := &DownloadTask{
+			ID:         record.ID,
+			URL:        record.URL,
+			FileName:   record.Filename,
+			UserID:     record.UserID,
+			pauseChan:  make(chan struct{}, 1),
+			resumeChan: make(chan struct{}, 1),
+			cancelChan: make(chan struct{}),
+			state:      "queued",
+			startTime:  time.Now(),
+			resumeFrom: record.Downloaded,
+			tmpPath:    TempFilePath(record.ID),
+			progress:   ProgressInfo{Status: "queued", LastUpdated: time.Now()},
+		}
+		manager.mutex.Lock()
+		manager.Tasks[taskID] = newTask
+		manager.mutex.Unlock()
+		manager.enqueue(taskID)
+		return nil
+	}
+
+	task.stateMu.Lock()
+	task.state = "running"
+	task.stateMu.Unlock()
+
+	select {
+	case task.resumeChan <- struct{}{}:
+	default:
+	}
+
+	db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).Update("status", db.StatusDownloading)
+	return nil
+}
+
+// RetryDownload 重试失败任务
+func RetryDownload(taskID string) (string, error) {
+	var record db.DownloadTask
+	if err := db.DB.Where("id = ?", taskID).First(&record).Error; err != nil {
+		return "", ErrTaskNotFound
+	}
+	if record.Status != db.StatusFailed && record.Status != db.StatusCancelled {
+		return "", errors.New("只有失败或已取消的任务可以重试")
+	}
+
+	// 清理旧记录，创建新任务
+	db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).Updates(map[string]interface{}{
+		"status":        db.StatusCancelled,
+		"error_message": "",
+	})
+
+	newID, _, err := StartDownload(record.URL, record.UserID)
+	return newID, err
+}
+
+// CancelDownload 取消任务（幂等）
+func CancelDownload(taskID string) error {
+	manager.mutex.RLock()
+	task, exists := manager.Tasks[taskID]
+	manager.mutex.RUnlock()
+
+	if !exists {
+		var record db.DownloadTask
+		if err := db.DB.Where("id = ?", taskID).First(&record).Error; err != nil {
+			return ErrTaskNotFound
+		}
+		if record.Status == db.StatusQueued || record.Status == db.StatusDownloading || record.Status == db.StatusPaused {
+			db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).Updates(map[string]interface{}{
+				"status": db.StatusCancelled,
+			})
+		}
+		return nil
+	}
+
+	task.cancel()
+	return nil
+}
+
+func (task *DownloadTask) cancel() {
+	task.stateOnce.Do(func() {
+		close(task.cancelChan)
+	})
+}
+
+// ==================== 下载执行 ====================
+
+func (task *DownloadTask) download() {
+	log.Printf("[%s] 开始: %s", task.ID, task.URL)
+
+	if err := task.fetch(); err != nil {
+		switch {
+		case errors.Is(err, ErrCancelled):
+			task.finishAs(db.StatusCancelled, "任务已取消", 0)
+		case errors.Is(err, ErrPaused):
+			task.finishAs(db.StatusPaused, "", 0)
+		default:
+			task.finishAs(db.StatusFailed, err.Error(), 0)
+		}
+		return
+	}
+}
+
+// fetch 下载到临时文件（支持 Range 续传）
+func (task *DownloadTask) fetch() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
+	defer cancel()
+
+	// 取消与暂停的监听
+	go func() {
+		select {
+		case <-task.cancelChan:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	// 多线程分片下载：服务器支持 Range 且文件足够大时启用
+	if task.resumeFrom == 0 {
+		segmentCount := db.GetSettingInt("segment_count", 4)
+		if segmentCount > 1 {
+			if size, ok := supportsRange(ctx, manager.client, task.URL); ok && size >= segmentMinSize {
+				if err := os.MkdirAll(filepath.Dir(task.tmpPath), 0o755); err != nil {
+					return fmt.Errorf("创建临时目录失败: %w", err)
+				}
+				log.Printf("[%s] 启用 %d 线程分片下载，总大小 %d 字节", task.ID, segmentCount, size)
+
+				sum, err := task.fetchSegmented(ctx, manager.client, size, segmentCount)
+				if err == nil {
+					info, statErr := os.Stat(task.tmpPath)
+					if statErr != nil {
+						return fmt.Errorf("临时文件不存在: %w", statErr)
+					}
+					task.publish(ProgressInfo{
+						Percent: 99, Status: "processing",
+						Total: info.Size(), Loaded: info.Size(),
+						TaskID: task.ID,
+					})
+					return task.saveResult(info.Size(), sum, "")
+				}
+
+				// 分片失败则回落到单连接
+				log.Printf("[%s] 分片下载失败，回落到单连接: %v", task.ID, err)
+				os.Remove(task.tmpPath)
+			}
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, task.URL, nil)
+	if err != nil {
+		return fmt.Errorf("创建请求失败: %w", err)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+	req.Header.Set("Accept", "*/*")
+
+	// 断点续传
+	offset := task.resumeFrom
+	if info, statErr := os.Stat(task.tmpPath); statErr == nil && info.Size() > 0 {
+		offset = info.Size()
+	}
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+
+	resp, err := manager.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return task.interrupted()
+		}
+		return fmt.Errorf("请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	appendMode := false
+	if offset > 0 {
+		if resp.StatusCode == http.StatusPartialContent {
+			appendMode = true
+		} else if resp.StatusCode == http.StatusOK {
+			offset = 0 // 服务器不支持 Range，从头开始
+		}
+	}
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("下载失败: HTTP %s", resp.Status)
+	}
+
+	maxBytes := int64(manager.config.Security.MaxFileSizeMB) * 1024 * 1024
+	if maxBytes <= 0 {
+		maxBytes = int64(db.GetSettingInt("max_file_size_mb", 2048)) * 1024 * 1024
+	}
+	if resp.ContentLength > 0 && offset+resp.ContentLength > maxBytes {
+		return fmt.Errorf("%w: 超过 %d MB", ErrTooLarge, maxBytes/1024/1024)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(task.tmpPath), 0o755); err != nil {
+		return fmt.Errorf("创建临时目录失败: %w", err)
+	}
+
+	flags := os.O_CREATE | os.O_WRONLY
+	if appendMode {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+		offset = 0
+	}
+
+	file, err := os.OpenFile(task.tmpPath, flags, 0o644)
+	if err != nil {
+		return fmt.Errorf("打开临时文件失败: %w", err)
+	}
+
+	hasher := sha256.New()
+	if appendMode && offset > 0 {
+		// 续传时需要重新计算已有部分的哈希
+		if err := hashExisting(task.tmpPath, hasher); err != nil {
+			log.Printf("[%s] 计算已有片段哈希失败: %v", task.ID, err)
+		}
+	}
+
+	total := offset + resp.ContentLength
+	downloaded := offset
+	buf := make([]byte, 128*1024)
+
+	lastUpdate := time.Now()
+	lastBytes := downloaded
+	var speed float64
+
+	// 暂停检测
+	paused := false
+	checkPause := func() bool {
+		select {
+		case <-task.pauseChan:
+			paused = true
+		default:
+		}
+		return paused
+	}
+
+	for {
+		select {
+		case <-task.cancelChan:
+			file.Close()
+			return ErrCancelled
+		default:
+		}
+
+		if paused {
+			// 等待恢复或取消
+			select {
+			case <-task.cancelChan:
+				file.Close()
+				return ErrCancelled
+			case <-task.resumeChan:
+				paused = false
+			case <-ctx.Done():
+				file.Close()
+				return ErrPaused
+			}
+		}
+
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			downloaded += int64(n)
+			if maxBytes > 0 && downloaded > maxBytes {
+				file.Close()
+				return fmt.Errorf("%w: 已超过 %d MB", ErrTooLarge, maxBytes/1024/1024)
+			}
+
+			globalLimiter.wait(n)
+
+			if _, err := file.Write(buf[:n]); err != nil {
+				file.Close()
+				return fmt.Errorf("写入失败: %w", err)
+			}
+			hasher.Write(buf[:n])
+
+			now := time.Now()
+			if elapsed := now.Sub(lastUpdate).Seconds(); elapsed >= 1 {
+				speed = float64(downloaded-lastBytes) / 1024 / 1024 / elapsed
+				lastUpdate = now
+				lastBytes = downloaded
+
+				percent := 0
+				if total > 0 {
+					percent = int(float64(downloaded) / float64(total) * 100)
+					if percent > 99 {
+						percent = 99
+					}
+				}
+
+				task.publish(ProgressInfo{
+					Percent:    percent,
+					Speed:      round2(speed),
+					Total:      total,
+					Loaded:     downloaded,
+					Status:     "downloading",
+					Resumable:  true,
+					ResumeFrom: offset,
+					TaskID:     task.ID,
+				})
+
+				db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
+					"progress":   percent,
+					"speed":      round2(speed),
+					"downloaded": downloaded,
+					"file_size":  downloaded,
+				})
+			}
+
+			checkPause()
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if ctx.Err() != nil {
+				file.Close()
+				return task.interrupted()
+			}
+			file.Close()
+			return fmt.Errorf("读取失败: %w", readErr)
+		}
+	}
+
+	if err := file.Sync(); err != nil {
+		log.Printf("[%s] 同步磁盘失败: %v", task.ID, err)
+	}
+	file.Close()
+
+	info, err := os.Stat(task.tmpPath)
+	if err != nil || info.Size() == 0 {
+		return errors.New("下载内容为空")
+	}
+
+	task.publish(ProgressInfo{
+		Percent:    99,
+		Status:     "processing",
+		Total:      info.Size(),
+		Loaded:     info.Size(),
+		Resumable:  true,
+		ResumeFrom: offset,
+		TaskID:     task.ID,
+	})
+
+	return task.saveResult(info.Size(), hex.EncodeToString(hasher.Sum(nil)), resp.Header.Get("Content-Type"))
+}
+
+// interrupted 区分取消与暂停
+func (task *DownloadTask) interrupted() error {
+	task.stateMu.Lock()
+	state := task.state
+	task.stateMu.Unlock()
+	if state == "paused" {
+		return ErrPaused
+	}
+	return ErrCancelled
+}
+
+func hashExisting(path string, h hash.Hash) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(h, f)
+	return err
+}
+
+// saveResult 落盘到存储后端并创建文件记录
+func (task *DownloadTask) saveResult(size int64, sum, contentType string) error {
+	// 服务器未返回或返回通用类型时，按文件名与内容推断，保证预览能识别
+	contentType = normalizeContentType(contentType, task.FileName)
+	if contentType == "application/octet-stream" {
+		contentType = sniffContentType(task.tmpPath, contentType)
+	}
+
+	// 秒传：同一用户已有相同内容则直接复用
+	if existing := findDuplicate(task.UserID, sum, size); existing != nil {
+		os.Remove(task.tmpPath)
+		db.DB.Model(&db.File{}).Where("id = ?", existing.ID).
+			Update("ref_count", existing.RefCount+1)
+
+		now := time.Now()
+		db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
+			"status":       db.StatusCompleted,
+			"progress":     100,
+			"speed":        0,
+			"file_size":    size,
+			"file_id":      existing.ID,
+			"dedup_of":     existing.ID,
+			"filename":     existing.Filename,
+			"completed_at": now,
+			"started_at":   task.startTime,
+		})
+
+		task.publish(ProgressInfo{Percent: 100, Status: "completed", Total: size, Loaded: size})
+		log.Printf("[%s] 秒传命中文件 #%d", task.ID, existing.ID)
+		task.finish()
+		return nil
+	}
+
+	provider := storage.Default().Provider()
+	if provider == nil {
+		return errors.New("存储后端不可用")
+	}
+
+	storageKey := buildStorageKey(task.UserID, task.FileName)
+	src, err := os.Open(task.tmpPath)
+	if err != nil {
+		return fmt.Errorf("打开临时文件失败: %w", err)
+	}
+	defer src.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+
+	if err := provider.Put(ctx, storageKey, src, size, contentType); err != nil {
+		return fmt.Errorf("保存到存储后端失败: %w", err)
+	}
+
+	// 图片生成缩略图（必须在删除临时文件之前）
+	thumbKey := ""
+	if strings.HasPrefix(contentType, "image/") {
+		thumbKey = generateThumbnail(ctx, task.tmpPath, storageKey)
+	}
+	os.Remove(task.tmpPath)
+
+	now := time.Now()
+	expiresAt := expiryTime()
+
+	file := db.File{
+		UserID:       task.UserID,
+		Filename:     task.FileName,
+		StorageKey:   storageKey,
+		Provider:     provider.Name(),
+		Size:         size,
+		ContentType:  contentType,
+		SHA256:       sum,
+		RefCount:     1,
+		ExpiresAt:    expiresAt,
+		ThumbnailKey: thumbKey,
+	}
+	if err := db.DB.Create(&file).Error; err != nil {
+		provider.Delete(ctx, storageKey)
+		return fmt.Errorf("创建文件记录失败: %w", err)
+	}
+
+	db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
+		"status":       db.StatusCompleted,
+		"progress":     100,
+		"speed":        0,
+		"file_size":    size,
+		"file_id":      file.ID,
+		"completed_at": now,
+		"started_at":   task.startTime,
+	})
+
+	task.publish(ProgressInfo{Percent: 100, Status: "completed", Total: size, Loaded: size})
+	log.Printf("[%s] 完成，文件 #%d，%d 字节", task.ID, file.ID, size)
+	task.finish()
+	return nil
+}
+
+// findDuplicate 查找可秒传的文件
+func findDuplicate(userID *uint, sum string, size int64) *db.File {
+	if sum == "" || size == 0 {
+		return nil
+	}
+	var file db.File
+	query := db.DB.Where("sha256 = ? AND size = ?", sum, size)
+	if userID != nil {
+		query = query.Where("user_id = ?", userID)
+	} else {
+		query = query.Where("user_id IS NULL")
+	}
+	if err := query.Order("id ASC").First(&file).Error; err != nil {
+		return nil
+	}
+	return &file
+}
+
+// buildStorageKey 生成存储键
+func buildStorageKey(userID *uint, filename string) string {
+	owner := "anonymous"
+	if userID != nil {
+		owner = fmt.Sprintf("u%d", *userID)
+	}
+	now := time.Now()
+	return fmt.Sprintf("%s/%d/%02d/%s", owner, now.Year(), now.Month(), filename)
+}
+
+// expiryTime 计算过期时间
+func expiryTime() *time.Time {
+	hours := db.GetSettingInt("file_retention_hours", 24)
+	if hours <= 0 {
+		return nil
+	}
+	t := time.Now().Add(time.Duration(hours) * time.Hour)
+	return &t
+}
+
+// finishAs 收尾
+func (task *DownloadTask) finishAs(status, errMsg string, size int64) {
+	updates := map[string]interface{}{"status": status, "speed": 0}
+	if errMsg != "" {
+		updates["error_message"] = errMsg
+	}
+	if status == db.StatusFailed || status == db.StatusCancelled {
+		updates["progress"] = 0
+	}
+
+	db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(updates)
+
+	progressStatus := "failed"
+	switch status {
+	case db.StatusCancelled:
+		progressStatus = "cancelled"
+	case db.StatusPaused:
+		progressStatus = "paused"
+	}
+
+	snap := task.snapshot()
+	task.publish(ProgressInfo{
+		Percent:    snap.Percent,
+		Total:      snap.Total,
+		Loaded:     snap.Loaded,
+		Status:     progressStatus,
+		Error:      errMsg,
+		Resumable:  progressStatus == "paused",
+		ResumeFrom: snap.Loaded,
+		TaskID:     task.ID,
+	})
+
+	if status == db.StatusFailed || status == db.StatusCancelled {
+		os.Remove(task.tmpPath)
+	}
+
+	log.Printf("[%s] 结束: %s %s", task.ID, status, errMsg)
+	task.finish()
+}
+
+// finish 从内存移除任务
+func (task *DownloadTask) finish() {
+	task.finishOnce.Do(func() {
+		manager.mutex.Lock()
+		task.finished = true
+		manager.mutex.Unlock()
+
+		go func() {
+			time.Sleep(10 * time.Second)
+			manager.mutex.Lock()
+			delete(manager.Tasks, task.ID)
+			manager.mutex.Unlock()
+		}()
+	})
+}
+
+// ==================== 查询 ====================
+
+// GetTaskProgress 获取进度
 func GetTaskProgress(taskID string) (*ProgressInfo, error) {
 	manager.mutex.RLock()
 	task, exists := manager.Tasks[taskID]
 	manager.mutex.RUnlock()
-	
-	if !exists {
-		// 尝试从数据库获取
-		var downloadTask db.DownloadTask
-		if err := db.DB.Where("id = ?", taskID).First(&downloadTask).Error; err != nil {
-			return nil, fmt.Errorf("任务不存在")
-		}
-		
-		// 状态映射：数据库状态(中文) -> 前端状态(英文)
-		status := "downloading"
-		switch downloadTask.Status {
-		case "已完成":
-			status = "completed"
-		case "下载失败":
-			status = "failed"
-		case "已取消":
-			status = "cancelled"
-		}
-		
-		return &ProgressInfo{
-			Percent: downloadTask.Progress,
-			Speed:   0,
-			Total:   downloadTask.FileSize,
-			Loaded:  int64(float64(downloadTask.FileSize) * float64(downloadTask.Progress) / 100),
-			Status:  status,
-		}, nil
+
+	if exists {
+		p := task.snapshot()
+		return &p, nil
 	}
-	
-	return task.Progress, nil
+
+	var record db.DownloadTask
+	if err := db.DB.Where("id = ?", taskID).First(&record).Error; err != nil {
+		return nil, ErrTaskNotFound
+	}
+
+	return &ProgressInfo{
+		Percent: record.Progress,
+		Speed:   0,
+		Total:   record.FileSize,
+		Loaded:  record.Downloaded,
+		Status:  mapStatus(record.Status),
+		Error:   record.ErrorMessage,
+	}, nil
 }
 
-// CancelDownload 取消下载任务
-func CancelDownload(taskID string) error {
-	manager.mutex.Lock()
-	task, exists := manager.Tasks[taskID]
-	manager.mutex.Unlock()
-	
-	if !exists {
-		return fmt.Errorf("任务不存在")
+func mapStatus(status string) string {
+	switch status {
+	case db.StatusCompleted:
+		return "completed"
+	case db.StatusFailed:
+		return "failed"
+	case db.StatusCancelled:
+		return "cancelled"
+	case db.StatusPaused:
+		return "paused"
+	case db.StatusQueued:
+		return "queued"
+	case db.StatusDeleted:
+		return "deleted"
+	default:
+		return "downloading"
 	}
-	
-	// 发送取消信号
-	close(task.cancelChan)
-	
-	// 更新数据库状态
-	db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).Updates(map[string]interface{}{
-		"status":   "已取消",
-		"progress": 0,
-	})
-	
-	// 删除临时文件
-	if _, err := os.Stat(task.TempFilePath); err == nil {
-		os.Remove(task.TempFilePath)
-	}
-	
-	// 从管理器中移除任务
-	manager.mutex.Lock()
-	delete(manager.Tasks, taskID)
-	delete(manager.callbacks, taskID)
-	manager.mutex.Unlock()
-	
-	return nil
 }
 
-// DeleteTaskFiles 删除任务相关文件
-func DeleteTaskFiles(basePath string, taskID string) {
-	// 查找并删除相关文件
-	patterns := []string{
-		filepath.Join(basePath, "**", "*"+taskID+"*"),
-		filepath.Join(basePath, "**", "*"+taskID[:8]+"*"),
-	}
-	
-	for _, pattern := range patterns {
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			log.Printf("查找文件失败 %s: %v", pattern, err)
+// ==================== 恢复与监控 ====================
+
+// recoverInterrupted 进程重启后把中断的下载任务标记为可恢复
+func (m *TaskManager) recoverInterrupted() {
+	var tasks []db.DownloadTask
+	db.DB.Where("status IN ?", []string{db.StatusDownloading, db.StatusQueued}).
+		Find(&tasks)
+
+	for _, t := range tasks {
+		m.mutex.RLock()
+		_, running := m.Tasks[t.ID]
+		m.mutex.RUnlock()
+		if running {
 			continue
 		}
-		
-		for _, match := range matches {
-			if err := os.Remove(match); err != nil {
-				log.Printf("删除文件失败 %s: %v", match, err)
-			} else {
-				log.Printf("已删除文件: %s", match)
-			}
-		}
+		db.DB.Model(&db.DownloadTask{}).Where("id = ?", t.ID).
+			Updates(map[string]interface{}{
+				"status":        db.StatusFailed,
+				"error_message": "服务重启导致中断，可点击重试",
+			})
+	}
+	if len(tasks) > 0 {
+		log.Printf("已标记 %d 个中断任务等待重试", len(tasks))
 	}
 }
 
-// RegisterProgressCallback 注册进度回调
-func RegisterProgressCallback(taskID string) chan ProgressInfo {
-	callback := make(chan ProgressInfo, 10)
-	
-	manager.mutex.Lock()
-	manager.callbacks[taskID] = append(manager.callbacks[taskID], callback)
-	manager.mutex.Unlock()
-	
-	return callback
-}
-
-// UnregisterProgressCallback 注销进度回调
-func UnregisterProgressCallback(taskID string, callback chan ProgressInfo) {
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	
-	callbacks := manager.callbacks[taskID]
-	for i, cb := range callbacks {
-		if cb == callback {
-			manager.callbacks[taskID] = append(callbacks[:i], callbacks[i+1:]...)
-			close(callback)
-			break
-		}
-	}
-}
-
-// 简化的下载方法 - 重构版本
-func (task *DownloadTask) download() {
-	log.Printf("开始任务 [%s]: 下载URL=%s, 文件路径=%s", task.ID, task.URL, task.FinalPath)
-	
-	// 创建临时目录
-	tempDir := filepath.Dir(task.TempFilePath)
-	if err := os.MkdirAll(tempDir, 0755); err != nil {
-		log.Printf("无法创建临时目录 %s: %v", tempDir, err)
-		task.updateProgress(&ProgressInfo{
-			Percent: 0,
-			Speed:   0,
-			Status:  fmt.Sprintf("创建临时目录失败: %v", err),
-		})
-		return
-	}
-	
-	// 创建简单的HTTP客户端
-	client := &http.Client{
-		Timeout: 30 * time.Minute, // 30分钟超时
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 10 * time.Second,
-		},
-	}
-	
-	// 创建请求
-	req, err := http.NewRequest("GET", task.URL, nil)
-	if err != nil {
-		log.Printf("[%s] 创建请求失败: %v", task.ID, err)
-		task.updateProgress(&ProgressInfo{
-			Percent: 0,
-			Speed:   0,
-			Status:  fmt.Sprintf("创建请求失败: %v", err),
-		})
-		return
-	}
-	
-	// 设置请求头
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Connection", "keep-alive")
-	
-	// 发起请求
-	log.Printf("[%s] 开始下载: %s", task.ID, task.URL)
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Printf("[%s] 请求失败: %v", task.ID, err)
-		task.updateProgress(&ProgressInfo{
-			Percent: 0,
-			Speed:   0,
-			Status:  fmt.Sprintf("请求失败: %v", err),
-		})
-		return
-	}
-	defer resp.Body.Close()
-	
-	if resp.StatusCode != http.StatusOK {
-		log.Printf("[%s] 请求返回非200状态码: %s", task.ID, resp.Status)
-		task.updateProgress(&ProgressInfo{
-			Percent: 0,
-			Speed:   0,
-			Status:  fmt.Sprintf("下载失败: HTTP %s", resp.Status),
-		})
-		return
-	}
-	
-	// 创建临时文件
-	tempFile, err := os.Create(task.TempFilePath)
-	if err != nil {
-		log.Printf("[%s] 无法创建临时文件: %v", task.ID, err)
-		task.updateProgress(&ProgressInfo{
-			Percent: 0,
-			Speed:   0,
-			Status:  fmt.Sprintf("创建临时文件失败: %v", err),
-		})
-		return
-	}
-	defer tempFile.Close()
-	
-	// 创建带缓冲的写入器
-	bufWriter := bufio.NewWriterSize(tempFile, 1*1024*1024) // 1MB 缓冲区
-	defer bufWriter.Flush()
-	
-	// 下载变量
-	total := resp.ContentLength
-	var downloaded int64
-	var lastTime = time.Now()
-	var lastDownloaded int64
-	var speed float64
-	
-	// 创建缓冲区
-	buf := make([]byte, 64*1024) // 64KB 缓冲区
-	
-	log.Printf("[%s] 开始读取数据，总大小: %d 字节", task.ID, total)
-	
-	// 下载循环
-	eofReached := false
-	readCount := 0
-	maxReads := 1000000 // 防止无限循环，最多读取100万次
-	consecutiveEOF := 0 // 连续EOF计数
-	
-	for !eofReached && readCount < maxReads {
-		readCount++
-		
-		select {
-		case <-task.cancelChan:
-			log.Printf("[%s] 用户取消下载", task.ID)
-			return
-		default:
-			// 读取数据
-			n, err := resp.Body.Read(buf)
-			
-			if n > 0 {
-				consecutiveEOF = 0 // 重置连续EOF计数
-				
-				// 写入文件
-				_, writeErr := bufWriter.Write(buf[:n])
-				if writeErr != nil {
-					log.Printf("[%s] 写入失败: %v", task.ID, writeErr)
-					task.updateProgress(&ProgressInfo{
-						Percent: int(float64(downloaded) / float64(total) * 100),
-						Speed:   0,
-						Status:  fmt.Sprintf("写入失败: %v", writeErr),
-					})
-					return
-				}
-				
-				// 更新下载量
-				downloaded += int64(n)
-				
-				// 每1秒更新一次进度
-				now := time.Now()
-				if now.Sub(lastTime).Seconds() >= 1.0 {
-					speed = float64(downloaded-lastDownloaded) / 1024 / 1024 / now.Sub(lastTime).Seconds()
-					lastTime = now
-					lastDownloaded = downloaded
-					
-					percent := 0
-					if total > 0 {
-						percent = int(float64(downloaded) / float64(total) * 100)
-						
-						// 关键进度点日志
-						if percent%10 == 0 || percent >= 80 {
-							log.Printf("[%s] 下载进度: %d%%, 已下载: %d/%d 字节, 速度: %.2f MB/s", 
-								task.ID, percent, downloaded, total, speed)
-						}
-					}
-					
-					task.updateProgress(&ProgressInfo{
-						Percent: percent,
-						Speed:   math.Round(speed * 100) / 100,
-						Total:   total,
-						Loaded:  downloaded,
-						Status:  "下载中",
-					})
-				}
-			}
-			
-			// 处理错误（包括EOF）
-			if err != nil {
-				if err == io.EOF {
-					consecutiveEOF++
-					if !eofReached {
-						log.Printf("[%s] 到达文件末尾，下载完成，准备调用finishDownload (读取次数: %d, 连续EOF: %d)", task.ID, readCount, consecutiveEOF)
-						eofReached = true
-					} else {
-						log.Printf("[%s] 警告：重复的EOF，忽略 (读取次数: %d, 连续EOF: %d)", task.ID, readCount, consecutiveEOF)
-						eofReached = true
-					}
-					
-					// 如果连续遇到多次EOF，强制退出
-					if consecutiveEOF > 5 {
-						log.Printf("[%s] 连续遇到 %d 次EOF，强制退出循环", task.ID, consecutiveEOF)
-						eofReached = true
-					}
-				} else {
-					log.Printf("[%s] 读取错误: %v (读取次数: %d)", task.ID, err, readCount)
-					task.updateProgress(&ProgressInfo{
-						Percent: int(float64(downloaded) / float64(total) * 100),
-						Speed:   0,
-						Status:  fmt.Sprintf("读取失败: %v", err),
-					})
-					return
-				}
-			} else {
-				consecutiveEOF = 0 // 重置连续EOF计数
-			}
-		}
-	}
-	
-	if readCount >= maxReads {
-		log.Printf("[%s] 警告：达到最大读取次数限制 (%d)，强制结束下载", task.ID, maxReads)
-	}
-	
-	log.Printf("[%s] 跳出下载循环，开始最终处理 (总读取次数: %d, 连续EOF: %d)", task.ID, readCount, consecutiveEOF)
-	
-	// 最终刷新
-	if err := bufWriter.Flush(); err != nil {
-		log.Printf("[%s] 最后刷新缓冲区失败: %v", task.ID, err)
-		return
-	}
-	
-	// 同步到磁盘
-	if err := tempFile.Sync(); err != nil {
-		log.Printf("[%s] 同步到磁盘失败: %v", task.ID, err)
-	}
-	
-	log.Printf("[%s] 下载完成，开始处理文件，调用finishDownload", task.ID)
-	
-	// 完成文件处理
-	task.finishDownload(total, downloaded)
-	
-	log.Printf("[%s] finishDownload调用完成", task.ID)
-}
-
-// 重构的文件完成处理 - 更强大的版本
-func (task *DownloadTask) finishDownload(total, downloaded int64) {
-	log.Printf("[%s] ===== 开始处理下载完成 =====", task.ID)
-	
-	// 防止重复处理
-	if task.processing {
-		log.Printf("[%s] 警告：任务已在处理中，跳过重复处理", task.ID)
-		return
-	}
-	
-	task.processing = true
-	defer func() {
-		task.processing = false
-	}()
-	
-	// 添加超时机制
-	done := make(chan bool, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[%s] finishDownload发生panic: %v", task.ID, r)
-				done <- false
-			}
-		}()
-		
-		task.processDownloadCompletion(total, downloaded)
-		done <- true
-	}()
-	
-	// 等待处理完成或超时
-	select {
-	case success := <-done:
-		if success {
-			log.Printf("[%s] finishDownload正常完成", task.ID)
-		} else {
-			log.Printf("[%s] finishDownload异常完成", task.ID)
-		}
-	case <-time.After(2 * time.Minute): // 2分钟超时
-		log.Printf("[%s] finishDownload超时，强制处理", task.ID)
-		task.handleFinalError("文件处理超时", total, downloaded)
-	}
-}
-
-// 实际的文件完成处理逻辑
-func (task *DownloadTask) processDownloadCompletion(total, downloaded int64) {
-	log.Printf("[%s] 总大小: %d, 已下载: %d", task.ID, total, downloaded)
-	
-	// 1. 首先更新进度为99%，表示正在处理
-	log.Printf("[%s] 步骤1: 更新进度为99%", task.ID)
-	task.updateProgress(&ProgressInfo{
-		Percent: 99,
-		Speed:   0,
-		Total:   total,
-		Loaded:  downloaded,
-		Status:  "正在处理文件",
-	})
-	
-	// 2. 验证临时文件
-	log.Printf("[%s] 步骤2: 验证临时文件", task.ID)
-	if err := task.validateTempFile(); err != nil {
-		log.Printf("[%s] 临时文件验证失败: %v", task.ID, err)
-		task.handleFinalError(fmt.Sprintf("临时文件验证失败: %v", err), total, downloaded)
-		return
-	}
-	
-	// 3. 确保目标目录存在
-	log.Printf("[%s] 步骤3: 确保目标目录存在", task.ID)
-	if err := task.ensureTargetDirectory(); err != nil {
-		log.Printf("[%s] 创建目标目录失败: %v", task.ID, err)
-		task.handleFinalError(fmt.Sprintf("创建目标目录失败: %v", err), total, downloaded)
-		return
-	}
-	
-	// 4. 移动文件到最终位置
-	log.Printf("[%s] 步骤4: 移动文件到最终位置", task.ID)
-	if err := task.moveFileToFinalLocation(); err != nil {
-		log.Printf("[%s] 移动文件失败: %v", task.ID, err)
-		task.handleFinalError(fmt.Sprintf("移动文件失败: %v", err), total, downloaded)
-		return
-	}
-	
-	// 5. 验证最终文件
-	log.Printf("[%s] 步骤5: 验证最终文件", task.ID)
-	if err := task.validateFinalFile(); err != nil {
-		log.Printf("[%s] 最终文件验证失败: %v", task.ID, err)
-		task.handleFinalError(fmt.Sprintf("最终文件验证失败: %v", err), total, downloaded)
-		return
-	}
-	
-	// 6. 清理临时文件
-	log.Printf("[%s] 步骤6: 清理临时文件", task.ID)
-	task.cleanupTempFile()
-	
-	// 7. 更新数据库和状态
-	log.Printf("[%s] 步骤7: 更新数据库和状态", task.ID)
-	task.updateFinalStatus(total, downloaded)
-	
-	log.Printf("[%s] ===== 下载任务完全完成 =====", task.ID)
-}
-
-// 验证临时文件
-func (task *DownloadTask) validateTempFile() error {
-	// 检查文件是否存在
-	info, err := os.Stat(task.TempFilePath)
-	if err != nil {
-		return fmt.Errorf("临时文件不存在: %w", err)
-	}
-	
-	// 检查文件大小
-	if info.Size() == 0 {
-		return fmt.Errorf("临时文件为空")
-	}
-	
-	// 检查文件权限
-	if info.Mode().Perm()&0400 == 0 {
-		return fmt.Errorf("临时文件无读取权限")
-	}
-	
-	log.Printf("[%s] 临时文件验证通过，大小: %d 字节", task.ID, info.Size())
-	return nil
-}
-
-// 确保目标目录存在
-func (task *DownloadTask) ensureTargetDirectory() error {
-	finalDir := filepath.Dir(task.FinalPath)
-	
-	// 检查目录是否已存在
-	if _, err := os.Stat(finalDir); err == nil {
-		log.Printf("[%s] 目标目录已存在: %s", task.ID, finalDir)
-		return nil
-	}
-	
-	// 创建目录
-	if err := os.MkdirAll(finalDir, 0755); err != nil {
-		return fmt.Errorf("创建目录失败: %w", err)
-	}
-	
-	log.Printf("[%s] 成功创建目标目录: %s", task.ID, finalDir)
-	return nil
-}
-
-// 移动文件到最终位置
-func (task *DownloadTask) moveFileToFinalLocation() error {
-	log.Printf("[%s] 开始移动文件: %s -> %s", task.ID, task.TempFilePath, task.FinalPath)
-	
-	// 检查目标文件是否已存在
-	if _, err := os.Stat(task.FinalPath); err == nil {
-		log.Printf("[%s] 目标文件已存在，先删除: %s", task.ID, task.FinalPath)
-		if err := os.Remove(task.FinalPath); err != nil {
-			return fmt.Errorf("删除已存在的目标文件失败: %w", err)
-		}
-	}
-	
-	// 尝试重命名（最快的方式）
-	err := os.Rename(task.TempFilePath, task.FinalPath)
-	if err == nil {
-		log.Printf("[%s] 文件重命名成功", task.ID)
-		return nil
-	}
-	
-	log.Printf("[%s] 重命名失败: %v，尝试复制", task.ID, err)
-	
-	// 重命名失败，尝试复制
-	if err := task.copyFileWithRetry(); err != nil {
-		return fmt.Errorf("复制文件失败: %w", err)
-	}
-	
-	log.Printf("[%s] 文件复制成功", task.ID)
-	return nil
-}
-
-// 带重试的文件复制
-func (task *DownloadTask) copyFileWithRetry() error {
-	maxRetries := 3
-	var lastErr error
-	
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		log.Printf("[%s] 复制尝试 %d/%d", task.ID, attempt, maxRetries)
-		
-		if err := task.copyFile(); err != nil {
-			lastErr = err
-			log.Printf("[%s] 复制尝试 %d 失败: %v", task.ID, attempt, err)
-			
-			if attempt < maxRetries {
-				// 等待一段时间后重试
-				time.Sleep(time.Duration(attempt) * time.Second)
-				continue
-			}
-		} else {
-			// 复制成功
-			return nil
-		}
-	}
-	
-	return fmt.Errorf("所有复制尝试都失败，最后错误: %w", lastErr)
-}
-
-// 执行文件复制
-func (task *DownloadTask) copyFile() error {
-	// 打开源文件
-	sourceFile, err := os.Open(task.TempFilePath)
-	if err != nil {
-		return fmt.Errorf("打开源文件失败: %w", err)
-	}
-	defer sourceFile.Close()
-	
-	// 创建目标文件
-	destFile, err := os.Create(task.FinalPath)
-	if err != nil {
-		return fmt.Errorf("创建目标文件失败: %w", err)
-	}
-	defer destFile.Close()
-	
-	// 使用带缓冲的复制
-	buf := make([]byte, 64*1024) // 64KB 缓冲区
-	bytesWritten, err := io.CopyBuffer(destFile, sourceFile, buf)
-	if err != nil {
-		return fmt.Errorf("复制数据失败: %w", err)
-	}
-	
-	log.Printf("[%s] 成功复制 %d 字节数据", task.ID, bytesWritten)
-	
-	// 同步到磁盘
-	if err := destFile.Sync(); err != nil {
-		return fmt.Errorf("同步文件失败: %w", err)
-	}
-	
-	return nil
-}
-
-// 验证最终文件
-func (task *DownloadTask) validateFinalFile() error {
-	// 检查文件是否存在
-	info, err := os.Stat(task.FinalPath)
-	if err != nil {
-		return fmt.Errorf("最终文件不存在: %w", err)
-	}
-	
-	// 检查文件大小
-	if info.Size() == 0 {
-		return fmt.Errorf("最终文件为空")
-	}
-	
-	// 检查文件权限
-	if info.Mode().Perm()&0400 == 0 {
-		return fmt.Errorf("最终文件无读取权限")
-	}
-	
-	// 如果知道原始大小，验证文件大小
-	if info.Size() != 0 {
-		log.Printf("[%s] 最终文件验证通过，大小: %d 字节", task.ID, info.Size())
-	}
-	
-	return nil
-}
-
-// 清理临时文件
-func (task *DownloadTask) cleanupTempFile() {
-	// 检查临时文件是否还存在
-	if _, err := os.Stat(task.TempFilePath); err != nil {
-		log.Printf("[%s] 临时文件已不存在，无需清理", task.ID)
-		return
-	}
-	
-	// 删除临时文件
-	if err := os.Remove(task.TempFilePath); err != nil {
-		log.Printf("[%s] 警告：删除临时文件失败: %v", task.ID, err)
-	} else {
-		log.Printf("[%s] 成功删除临时文件", task.ID)
-	}
-}
-
-// 处理最终错误
-func (task *DownloadTask) handleFinalError(errorMsg string, total, downloaded int64) {
-	// 更新数据库状态为失败
-	db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
-		"status":    "下载失败",
-		"progress":  0,
-		"file_size": downloaded,
-	})
-	
-	// 更新进度状态
-	task.updateProgress(&ProgressInfo{
-		Percent: 0,
-		Speed:   0,
-		Total:   total,
-		Loaded:  downloaded,
-		Status:  errorMsg,
-	})
-	
-	// 清理临时文件
-	task.cleanupTempFile()
-	
-	// 标记任务完成（即使是失败的）
-	task.finished = true
-	
-	// 延迟清理任务（给前端一些时间获取最终状态）
-	go func() {
-		time.Sleep(5 * time.Second) // 等待5秒
-		task.cleanupFromManager()
-	}()
-}
-
-// 更新最终状态
-func (task *DownloadTask) updateFinalStatus(total, downloaded int64) {
-	// 获取最终文件大小
-	var finalSize int64
-	if info, err := os.Stat(task.FinalPath); err == nil {
-		finalSize = info.Size()
-	} else {
-		finalSize = downloaded
-		log.Printf("[%s] 警告：无法获取最终文件大小，使用下载大小: %d", task.ID, downloaded)
-	}
-	
-	// 更新数据库记录
-	if err := db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
-		"status":    "已完成",
-		"progress":  100,
-		"file_size": finalSize,
-	}).Error; err != nil {
-		log.Printf("[%s] 警告：更新数据库失败: %v", task.ID, err)
-	}
-	
-	// 更新最终进度状态
-	task.updateProgress(&ProgressInfo{
-		Percent: 100,
-		Speed:   0,
-		Total:   finalSize,
-		Loaded:  finalSize,
-		Status:  "已完成",
-	})
-	
-	// 标记任务完成
-	task.finished = true
-	
-	// 延迟清理任务（给前端一些时间获取最终状态）
-	go func() {
-		time.Sleep(5 * time.Second) // 等待5秒
-		task.cleanupFromManager()
-	}()
-	
-	log.Printf("[%s] 下载任务成功完成，最终文件大小: %d 字节", task.ID, finalSize)
-}
-
-// 从管理器中清理任务
-func (task *DownloadTask) cleanupFromManager() {
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	
-	// 移除任务
-	if _, exists := manager.Tasks[task.ID]; exists {
-		delete(manager.Tasks, task.ID)
-		log.Printf("[%s] 已从任务管理器中移除", task.ID)
-	}
-	
-	// 清理回调
-	if callbacks, exists := manager.callbacks[task.ID]; exists {
-		for _, callback := range callbacks {
-			close(callback)
-		}
-		delete(manager.callbacks, task.ID)
-		log.Printf("[%s] 已清理所有回调", task.ID)
-	}
-}
-
-// 更新进度并通知回调
-func (task *DownloadTask) updateProgress(progress *ProgressInfo) {
-	// 设置更新时间
-	progress.LastUpdated = time.Now()
-	task.Progress = progress
-	
-	// 更新数据库
-	if progress.Percent > 0 {
-		db.DB.Model(&db.DownloadTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
-			"progress": progress.Percent,
-		})
-	}
-	
-	// 通知回调
-	manager.mutex.RLock()
-	callbacks := manager.callbacks[task.ID]
-	manager.mutex.RUnlock()
-	
-	for _, callback := range callbacks {
-		select {
-		case callback <- *progress:
-		default:
-			// 通道已满，跳过
-		}
-	}
-}
-
-// 清理临时文件
-func cleanupTempFiles(tempDir string) {
-	ticker := time.NewTicker(1 * time.Hour)
-	defer ticker.Stop()
-	
-	for {
-		select {
-		case <-ticker.C:
-			files, err := os.ReadDir(tempDir)
-			if err != nil {
-				log.Printf("读取临时目录失败: %v", err)
-				continue
-			}
-			
-			for _, file := range files {
-				if file.IsDir() {
-					continue
-				}
-				
-				filePath := filepath.Join(tempDir, file.Name())
-				info, err := file.Info()
-				if err != nil {
-					continue
-				}
-				
-				// 删除超过24小时的临时文件
-				if time.Since(info.ModTime()) > 24*time.Hour {
-					if err := os.Remove(filePath); err != nil {
-						log.Printf("删除临时文件失败 %s: %v", filePath, err)
-					} else {
-						log.Printf("已删除临时文件: %s", filePath)
-					}
-				}
-			}
-		}
-	}
-}
-
-// 从URL中提取文件名
-func getFilenameFromURL(urlStr string) string {
-	parsedURL, err := url.Parse(urlStr)
-	if err != nil {
-		return ""
-	}
-	
-	// 从路径中提取文件名
-	path := parsedURL.Path
-	if path == "" || path == "/" {
-		return ""
-	}
-	
-	// 获取路径的最后一部分
-	parts := strings.Split(path, "/")
-	if len(parts) == 0 {
-		return ""
-	}
-	
-	filename := parts[len(parts)-1]
-	if filename == "" {
-		return ""
-	}
-	
-	// 清理文件名
-	return sanitizeFilename(filename)
-}
-
-// 清理文件名
-func sanitizeFilename(filename string) string {
-	// 移除或替换不安全的字符
-	unsafeChars := []string{"<", ">", ":", "\"", "|", "?", "*", "\\", "/"}
-	result := filename
-	
-	for _, char := range unsafeChars {
-		result = strings.ReplaceAll(result, char, "_")
-	}
-	
-	// 限制长度
-	if len(result) > 200 {
-		ext := filepath.Ext(result)
-		name := result[:200-len(ext)]
-		result = name + ext
-	}
-	
-	return result
-}
-
-// 生成唯一文件名 - 改进版本
-func getUniqueFilename(dir, originalFilename string, excludeTaskID string) string {
-	baseName := strings.TrimSuffix(originalFilename, filepath.Ext(originalFilename))
-	ext := filepath.Ext(originalFilename)
-	
-	filename := originalFilename
-	counter := 1
-	
-	for {
-		// 检查文件系统中是否存在
-		filePath := filepath.Join(dir, filename)
-		if _, err := os.Stat(filePath); os.IsNotExist(err) {
-			// 检查当前下载任务中是否有同名文件
-			if !isFilenameInUseByTasks(filename, excludeTaskID) {
-				// 检查数据库记录中是否有同名文件
-				if !isFilenameInDatabase(filename, excludeTaskID) {
-					return filename
-				}
-			}
-		}
-		
-		filename = fmt.Sprintf("%s_%d%s", baseName, counter, ext)
-		counter++
-		
-		if counter > 1000 {
-			// 防止无限循环，使用时间戳
-			filename = fmt.Sprintf("%s_%d%s", baseName, time.Now().Unix(), ext)
-			break
-		}
-	}
-	
-	return filename
-}
-
-// 检查文件名是否被当前下载任务使用
-func isFilenameInUseByTasks(filename, excludeTaskID string) bool {
-	manager.mutex.RLock()
-	defer manager.mutex.RUnlock()
-	
-	for taskID, task := range manager.Tasks {
-		if taskID != excludeTaskID && task.FileName == filename {
-			log.Printf("文件名冲突：%s 已被任务 %s 使用", filename, taskID)
-			return true
-		}
-	}
-	return false
-}
-
-// 检查文件名是否在数据库记录中存在
-func isFilenameInDatabase(filename, excludeTaskID string) bool {
-	var count int64
-	query := db.DB.Model(&db.DownloadTask{}).Where("filename = ?", filename)
-	
-	if excludeTaskID != "" {
-		query = query.Where("id != ?", excludeTaskID)
-	}
-	
-	// 只检查有效的下载记录（已完成或下载中的任务）
-	query = query.Where("status IN ?", []string{"下载中", "已完成"})
-	
-	if err := query.Count(&count).Error; err != nil {
-		log.Printf("检查数据库文件名冲突失败: %v", err)
-		return false
-	}
-	
-	if count > 0 {
-		log.Printf("文件名冲突：%s 在数据库中有 %d 条有效记录", filename, count)
-		return true
-	}
-	
-	return false
-}
-
-// 任务监控
-func (manager *TaskManager) monitorTasks() {
+// monitorTasks 监控卡住的任务
+func (m *TaskManager) monitorTasks() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
-	
-	log.Println("任务监控已启动")
-	
+
+	log.Println("下载任务监控已启动")
+
 	for {
 		select {
-		case <-ticker.C:
-			manager.checkStuckTasks()
-		case <-manager.stopChan:
-			log.Println("任务监控停止")
+		case <-m.stopChan:
 			return
+		case <-ticker.C:
+			m.checkStuck()
 		}
 	}
 }
 
-// 检查卡住的任务
-func (manager *TaskManager) checkStuckTasks() {
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	
-	now := time.Now()
-	stuckTasks := []string{}
-	
-	for taskID, task := range manager.Tasks {
-		// 检查任务是否超时（超过30分钟）
-		if now.Sub(task.startTime) > 30*time.Minute {
-			log.Printf("[%s] 任务超时，自动清理", taskID)
-			stuckTasks = append(stuckTasks, taskID)
+func (m *TaskManager) checkStuck() {
+	type stuck struct {
+		task   *DownloadTask
+		reason string
+	}
+	var candidates []stuck
+
+	m.mutex.RLock()
+	for _, task := range m.Tasks {
+		if task.finished {
 			continue
 		}
-		
-		// 检查进度是否长时间未更新（超过5分钟）
-		if now.Sub(task.Progress.LastUpdated) > 5*time.Minute {
-			log.Printf("[%s] 任务进度长时间未更新，可能卡住", taskID)
-			
-			// 如果任务已完成但还在管理器中，强制清理
-			if task.finished {
-				log.Printf("[%s] 任务已完成但未清理，强制移除", taskID)
-				stuckTasks = append(stuckTasks, taskID)
-			}
+		task.stateMu.Lock()
+		paused := task.state == "paused"
+		task.stateMu.Unlock()
+		if paused {
+			continue
+		}
+		if time.Since(task.startTime) > 6*time.Hour {
+			candidates = append(candidates, stuck{task, "任务超时"})
+			continue
+		}
+		if time.Since(task.snapshot().LastUpdated) > 10*time.Minute {
+			candidates = append(candidates, stuck{task, "进度长时间未更新"})
 		}
 	}
-	
-	// 清理卡住的任务
-	for _, taskID := range stuckTasks {
-		if task, exists := manager.Tasks[taskID]; exists {
-			// 更新数据库状态
-			db.DB.Model(&db.DownloadTask{}).Where("id = ?", taskID).Updates(map[string]interface{}{
-				"status": "下载失败",
-			})
-			
-			// 清理临时文件
-			if _, err := os.Stat(task.TempFilePath); err == nil {
-				os.Remove(task.TempFilePath)
-			}
-			
-			// 从管理器中移除
-			delete(manager.Tasks, taskID)
-			
-			// 清理回调
-			if callbacks, exists := manager.callbacks[taskID]; exists {
-				for _, callback := range callbacks {
-					close(callback)
-				}
-				delete(manager.callbacks, taskID)
-			}
-			
-			log.Printf("[%s] 已清理卡住的任务", taskID)
-		}
+	m.mutex.RUnlock()
+
+	for _, item := range candidates {
+		log.Printf("[%s] %s，自动终止", item.task.ID, item.reason)
+		item.task.cancel()
 	}
 }
 
-// ShutdownDownloader 优雅关闭下载管理器
-func ShutdownDownloader() {
+// ShutdownDownloader 优雅关闭
+func ShutdownDownloader(ctx context.Context) {
 	if manager == nil {
 		return
 	}
-	
-	log.Println("正在关闭下载管理器...")
-	
-	// 停止监控
-	close(manager.stopChan)
-	
-	// 等待所有任务完成或超时
-	timeout := time.After(30 * time.Second)
-	ticker := time.NewTicker(1 * time.Second)
+
+	log.Printf("正在关闭下载管理器，运行中: %d", ActiveTaskCount())
+	manager.stopOnce.Do(func() { close(manager.stopChan) })
+
+	manager.mutex.RLock()
+	tasks := make([]*DownloadTask, 0, len(manager.Tasks))
+	for _, task := range manager.Tasks {
+		tasks = append(tasks, task)
+	}
+	manager.mutex.RUnlock()
+
+	for _, task := range tasks {
+		task.cancel()
+	}
+
+	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
+		case <-ctx.Done():
+			log.Println("等待下载任务退出超时")
+			return
 		case <-ticker.C:
-			manager.mutex.RLock()
-			activeTasks := len(manager.Tasks)
-			manager.mutex.RUnlock()
-			
-			if activeTasks == 0 {
-				log.Println("所有下载任务已完成，下载管理器已关闭")
+			if ActiveTaskCount() == 0 {
+				log.Println("所有下载任务已结束")
 				return
 			}
-			
-			log.Printf("等待 %d 个活动任务完成...", activeTasks)
-			
-		case <-timeout:
-			log.Println("等待超时，强制关闭下载管理器")
-			
-			// 强制取消所有任务
-			manager.mutex.Lock()
-			for taskID, task := range manager.Tasks {
-				log.Printf("强制取消任务: %s", taskID)
-				close(task.cancelChan)
-				
-				// 清理临时文件
-				if _, err := os.Stat(task.TempFilePath); err == nil {
-					os.Remove(task.TempFilePath)
-				}
-			}
-			manager.mutex.Unlock()
-			
-			return
 		}
 	}
 }
 
-// GetDownloadLocation 获取下载文件的存储位置信息
-func GetDownloadLocation(taskID string) (string, error) {
-	// 先从内存中查找
-	manager.mutex.RLock()
-	if task, exists := manager.Tasks[taskID]; exists {
-		manager.mutex.RUnlock()
-		return task.FinalPath, nil
-	}
-	manager.mutex.RUnlock()
-	
-	// 从数据库查找
-	var downloadTask db.DownloadTask
-	if err := db.DB.Where("id = ?", taskID).First(&downloadTask).Error; err != nil {
-		return "", fmt.Errorf("任务不存在")
-	}
-	
-	return downloadTask.FilePath, nil
+// ==================== 工具函数 ====================
+
+// rateLimiter 简单令牌桶限速器（全局共享）
+type rateLimiter struct {
+	mu          sync.Mutex
+	bytesPerSec int64
+	allowance   float64
+	last        time.Time
 }
 
-// GetDownloadInfo 获取下载任务的详细信息
-func GetDownloadInfo(taskID string) (*DownloadTask, error) {
-	// 先从内存中查找
-	manager.mutex.RLock()
-	if task, exists := manager.Tasks[taskID]; exists {
-		manager.mutex.RUnlock()
-		return task, nil
+var globalLimiter = &rateLimiter{last: time.Now()}
+
+// SetGlobalSpeed 设置全局限速（MB/s，0 表示不限）
+func SetGlobalSpeed(mbps int) {
+	globalLimiter.mu.Lock()
+	defer globalLimiter.mu.Unlock()
+	globalLimiter.bytesPerSec = int64(mbps) * 1024 * 1024
+}
+
+// wait 阻塞直到允许写入 n 字节
+func (r *rateLimiter) wait(n int) {
+	r.mu.Lock()
+	limit := r.bytesPerSec
+	if limit <= 0 {
+		r.mu.Unlock()
+		return
 	}
-	manager.mutex.RUnlock()
-	
-	// 从数据库查找
-	var downloadTask db.DownloadTask
-	if err := db.DB.Where("id = ?", taskID).First(&downloadTask).Error; err != nil {
-		return nil, fmt.Errorf("任务不存在")
+
+	now := time.Now()
+	elapsed := now.Sub(r.last).Seconds()
+	r.last = now
+	r.allowance += elapsed * float64(limit)
+
+	// 允许 1 秒的突发
+	if r.allowance > float64(limit) {
+		r.allowance = float64(limit)
 	}
-	
-	// 转换为DownloadTask结构
-	task := &DownloadTask{
-		ID:           downloadTask.ID,
-		URL:          downloadTask.URL,
-		FinalPath:    downloadTask.FilePath,
-		FileName:     downloadTask.Filename,
-		UserID:       downloadTask.UserID,
-		Progress: &ProgressInfo{
-			Percent: downloadTask.Progress,
-			Status:  downloadTask.Status,
-		},
+
+	r.allowance -= float64(n)
+	var sleep time.Duration
+	if r.allowance < 0 {
+		sleep = time.Duration(-r.allowance / float64(limit) * float64(time.Second))
 	}
-	
-	return task, nil
-} 
+	r.mu.Unlock()
+
+	if sleep > 0 {
+		time.Sleep(sleep)
+	}
+}
+
+// normalizeContentType 服务器未给出明确类型时按扩展名补全
+func normalizeContentType(raw, filename string) string {
+	ct := strings.ToLower(strings.TrimSpace(raw))
+	// 明确且非通用的类型直接采用
+	if ct != "" && ct != "application/octet-stream" && ct != "binary/octet-stream" &&
+		ct != "application/unknown" && ct != "text/plain; charset=utf-8" {
+		return raw
+	}
+
+	ext := ""
+	if idx := strings.LastIndex(filename, "."); idx >= 0 && idx < len(filename)-1 {
+		ext = strings.ToLower(filename[idx+1:])
+	}
+
+	switch ext {
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "svg":
+		return "image/svg+xml"
+	case "bmp":
+		return "image/bmp"
+	case "avif":
+		return "image/avif"
+	case "mp4":
+		return "video/mp4"
+	case "webm":
+		return "video/webm"
+	case "ogg":
+		return "video/ogg"
+	case "mp3":
+		return "audio/mpeg"
+	case "wav":
+		return "audio/wav"
+	case "m4a":
+		return "audio/mp4"
+	case "pdf":
+		return "application/pdf"
+	case "txt", "log", "sum":
+		return "text/plain; charset=utf-8"
+	case "md":
+		return "text/markdown; charset=utf-8"
+	case "json":
+		return "application/json"
+	case "csv":
+		return "text/csv; charset=utf-8"
+	case "xml":
+		return "application/xml"
+	case "yml", "yaml":
+		return "text/yaml; charset=utf-8"
+	case "html", "htm":
+		return "text/html; charset=utf-8"
+	case "css":
+		return "text/css; charset=utf-8"
+	case "js":
+		return "text/javascript; charset=utf-8"
+	}
+
+	// 无扩展名的纯文本类（如 SHA256SUMS、LICENSE、README）
+	if ext == "" && looksLikeText(filename) {
+		return "text/plain; charset=utf-8"
+	}
+
+	if ct == "" {
+		return "application/octet-stream"
+	}
+	return raw
+}
+
+// sniffContentType 读取文件头部判断是否为文本
+func sniffContentType(path, fallback string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return fallback
+	}
+	defer f.Close()
+
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	if n == 0 {
+		return fallback
+	}
+	buf = buf[:n]
+
+	// 含 NUL 视为二进制
+	for _, b := range buf {
+		if b == 0 {
+			return fallback
+		}
+	}
+	// 控制字符过多也视为二进制
+	control := 0
+	for _, b := range buf {
+		if b < 0x09 || (b > 0x0D && b < 0x20) {
+			control++
+		}
+	}
+	if control*10 > len(buf) {
+		return fallback
+	}
+	return "text/plain; charset=utf-8"
+}
+
+// looksLikeText 按常见无扩展名文本文件判断
+func looksLikeText(filename string) bool {
+	base := strings.ToUpper(filename)
+	switch base {
+	case "SHA256SUMS", "SHA1SUMS", "MD5SUMS", "LICENSE", "README", "CHANGELOG", "AUTHORS", "COPYING", "NOTICE", "VERSION", "MAKEFILE":
+		return true
+	}
+	return false
+}
+
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+// TempFilePath 临时文件路径
+func TempFilePath(taskID string) string {
+	dir := "temp"
+	if manager != nil {
+		dir = manager.config.Paths.TempDir
+	}
+	return filepath.Join(dir, taskID+".part")
+}
+
+func getFilenameFromURL(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	path := strings.TrimSuffix(parsed.Path, "/")
+	if path == "" {
+		return ""
+	}
+	parts := strings.Split(path, "/")
+	return sanitizeFilename(parts[len(parts)-1])
+}
+
+// sanitizeFilename 清理文件名
+func sanitizeFilename(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	name = filepath.Base(filepath.Clean("/" + strings.ReplaceAll(name, "\\", "/")))
+	name = strings.Trim(name, ".")
+	if name == "" || name == "/" {
+		return ""
+	}
+
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r == '<' || r == '>' || r == ':' || r == '"' || r == '|' || r == '?' ||
+			r == '*' || r == '/' || r == '\\':
+			b.WriteRune('_')
+		case unicode.IsControl(r):
+		default:
+			b.WriteRune(r)
+		}
+	}
+
+	result := strings.TrimSpace(b.String())
+	result = strings.Trim(result, ".")
+	if result == "" {
+		return ""
+	}
+	if len(result) > 180 {
+		ext := filepath.Ext(result)
+		if len(ext) > 20 {
+			ext = ""
+		}
+		keep := 180 - len(ext)
+		if keep < 1 {
+			keep = 1
+		}
+		for keep > 0 && !utf8.RuneStart(result[keep]) {
+			keep--
+		}
+		result = result[:keep] + ext
+	}
+	return result
+}
+
+// SanitizeFilename 供外部包使用
+func SanitizeFilename(name string) string { return sanitizeFilename(name) }
+
+func cleanupTempFiles(tempDir string) {
+	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-manager.stopChan:
+			return
+		case <-ticker.C:
+			entries, err := os.ReadDir(tempDir)
+			if err != nil {
+				continue
+			}
+			for _, entry := range entries {
+				if entry.IsDir() {
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil {
+					continue
+				}
+				if time.Since(info.ModTime()) < 24*time.Hour {
+					continue
+				}
+				path := filepath.Join(tempDir, entry.Name())
+				taskID := strings.TrimSuffix(entry.Name(), ".part")
+				manager.mutex.RLock()
+				_, active := manager.Tasks[taskID]
+				manager.mutex.RUnlock()
+				if active {
+					continue
+				}
+				if err := os.Remove(path); err == nil {
+					log.Printf("已清理临时文件: %s", path)
+				}
+			}
+		}
+	}
+}

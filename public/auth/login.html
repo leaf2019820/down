@@ -30,7 +30,7 @@
                         </a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link d-flex align-items-center text-dark" href="https://rxstore24.cc/" target="_blank">
+                        <a class="nav-link d-flex align-items-center text-dark" href="https://rxleaf.cn/" target="_blank">
                             <i class="fas fa-link me-1 text-primary"></i>小小若溪
                         </a>
                     </li>
@@ -119,64 +119,6 @@
     <!-- Bootstrap 5 JS -->
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <!-- 自定义脚本 -->
-    <script>
-    // 显示Toast的函数
-    function showToast(message, type = 'success') {
-        const toastEl = document.getElementById('toast');
-        const toastBody = toastEl.querySelector('.toast-body');
-        toastBody.textContent = message;
-        
-        // 根据类型设置不同的背景色
-        if (type === 'success') {
-            toastEl.style.backgroundColor = '#22c55e';
-        } else if (type === 'error') {
-            toastEl.style.backgroundColor = '#ef4444';
-        } else if (type === 'warning') {
-            toastEl.style.backgroundColor = '#f59e0b';
-        }
-        
-        const toast = new bootstrap.Toast(toastEl, {
-            animation: true,
-            autohide: true,
-            delay: 3000
-        });
-        toast.show();
-    }
-
-    // 登录表单提交
-    const loginForm = document.getElementById('loginForm');
-    if (loginForm) {
-        loginForm.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const email = document.getElementById('email').value;
-            const password = document.getElementById('password').value;
-
-            try {
-                const response = await fetch('/api/auth/login', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({ email, password })
-                });
-
-                const data = await response.json();
-                
-                if (response.ok) {
-                    // 保存 token 到 localStorage
-                    localStorage.setItem('token', data.token);
-                    showToast('登录成功', 'success');
-                    // 登录成功后重定向到首页
-                    window.location.href = '/';
-                } else {
-                    showToast(data.error || '登录失败', 'error');
-                }
-            } catch (error) {
-                console.error('登录失败:', error);
-                showToast('登录失败，请稍后重试', 'error');
-            }
-        });
-    }
-    </script>
+    <script src="../js/auth.js"></script>
 </body>
 </html> 

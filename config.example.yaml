@@ -1,0 +1,50 @@
+# 文件下载器配置示例
+# 本文件不含任何真实凭据，可安全提交到仓库。
+# 复制为 config.yaml 后按需修改；容器部署时也可以直接用环境变量，无需本文件。
+
+server:
+  port: 3000
+  env: production          # development | production
+
+database:
+  host: 127.0.0.1          # 环境变量 DB_HOST
+  port: 3306
+  user: root
+  password: ""             # 环境变量 DB_PASSWORD，留空则在容器内使用默认值
+  dbname: down             # 库不存在时会自动创建
+
+jwt:
+  secret: ""               # 留空自动生成并保存到 data/.jwt_secret
+  expires_in: 7            # 天数
+
+smtp:
+  host: smtp.qq.com
+  port: 465
+  username: ""             # 留空则进入开发模式：验证码打印到日志
+  password: ""             # QQ 邮箱为 SMTP 授权码，不是登录密码
+  from_name: 文件下载器
+
+paths:
+  data_dir: ./data
+  download_dir: ./downloads
+  user_dir: ./data/users
+  temp_dir: ./temp
+
+amap:
+  api_key: ""              # 可选，用于页脚展示服务器归属地
+
+security:
+  # 跨域白名单，逗号分隔；留空表示只允许同源访问
+  cors_origins: ""
+  # 反向代理地址，逗号分隔；留空表示不信任任何代理头
+  trusted_proxies: ""
+  # 允许下载的域名白名单，逗号分隔；留空表示不限制域名（仍会拦截内网地址）
+  allowed_hosts: ""
+  rate_limit_per_minute: 120
+  max_concurrent_downloads: 5
+  max_file_size_mb: 2048
+  file_retention_hours: 24
+  cleanup_interval_minutes: 60
+  allow_anonymous_download: true
+  allow_private_ip_download: false
+  token_max_age_minutes: 0   # 0 = 不额外限制令牌签发时间

@@ -1,194 +1,159 @@
 package storage
 
 import (
+	"context"
 	"log"
-	"os"
-	"path/filepath"
-	"strconv"
+	"sync"
 	"time"
 
 	"github.com/downloader/internal/config"
 	"github.com/downloader/internal/db"
 )
 
-// Manager 文件存储管理器
+// Manager 存储管理器：持有当前生效的 Provider，支持管理员在线切换
 type Manager struct {
-	config *config.Config
-	stopCh chan struct{}
+	mu       sync.RWMutex
+	provider Provider
+	cfg      *config.Config
+	errorMsg string
 }
 
-// NewManager 创建一个新的存储管理器
+var defaultManager *Manager
+
+// NewManager 创建存储管理器并根据配置初始化后端
 func NewManager(cfg *config.Config) *Manager {
-	return &Manager{
-		config: cfg,
-		stopCh: make(chan struct{}),
-	}
+	m := &Manager{cfg: cfg}
+	m.reload()
+	defaultManager = m
+	return m
 }
 
-// Start 启动管理器
-func (m *Manager) Start() {
-	// 确保目录存在
-	m.ensureDirectories()
-
-	// 启动文件清理任务
-	go m.startCleanupTask()
-
-	log.Println("存储管理器已启动")
+// Default 返回全局存储管理器
+func Default() *Manager {
+	return defaultManager
 }
 
-// Stop 停止管理器
-func (m *Manager) Stop() {
-	close(m.stopCh)
-	log.Println("存储管理器已停止")
-}
+// reload 按数据库设置重建 Provider
+func (m *Manager) reload() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-// 确保目录存在
-func (m *Manager) ensureDirectories() {
-	dirs := []string{
-		m.config.Paths.DownloadDir,
-		m.config.Paths.UserDir,
-		m.config.Paths.TempDir,
-	}
+	providerType := db.GetSettingString("storage_provider", db.StorageLocal)
 
-	for _, dir := range dirs {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			log.Printf("无法创建目录 %s: %v", dir, err)
+	var provider Provider
+	var err error
+
+	switch providerType {
+	case db.StorageS3:
+		provider, err = NewS3(
+			db.GetSettingString("s3_endpoint", ""),
+			db.GetSettingString("s3_region", ""),
+			db.GetSettingString("s3_bucket", ""),
+			db.GetSettingString("s3_access_key", ""),
+			db.GetSettingString("s3_secret_key", ""),
+			db.GetSettingBool("s3_use_ssl", true),
+			db.GetSettingBool("s3_path_style", false),
+		)
+		if err != nil {
+			log.Printf("S3 存储初始化失败，回退到本地存储: %v", err)
+			m.errorMsg = err.Error()
+			provider, _ = NewLocal(m.cfg.Paths.DownloadDir)
+		} else {
+			m.errorMsg = ""
+		}
+	default:
+		provider, err = NewLocal(m.cfg.Paths.DownloadDir)
+		if err != nil {
+			log.Printf("本地存储初始化失败: %v", err)
+			m.errorMsg = err.Error()
 		}
 	}
+
+	m.provider = provider
+	if provider != nil {
+		log.Printf("存储后端已启用: %s", provider.Name())
+	}
 }
 
-// 启动文件清理任务
-func (m *Manager) startCleanupTask() {
-	for {
-		// 获取清理间隔设置
-		var setting db.Setting
-		var cleanupInterval int64 = 60 // 默认60分钟
-		
-		if err := db.DB.Where("setting_key = ?", "cleanup_interval_minutes").First(&setting).Error; err == nil {
-			if val, err := strconv.ParseInt(setting.SettingValue, 10, 64); err == nil {
-				cleanupInterval = val
+// Reload 供管理后台保存设置后调用
+func (m *Manager) Reload() { m.reload() }
+
+// Provider 获取当前 Provider
+func (m *Manager) Provider() Provider {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.provider
+}
+
+// Name 当前后端名称
+func (m *Manager) Name() string {
+	if p := m.Provider(); p != nil {
+		return p.Name()
+	}
+	return "unknown"
+}
+
+// Error 最近一次初始化错误
+func (m *Manager) Error() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.errorMsg
+}
+
+// StartCleanup 启动后台清理协程
+func (m *Manager) StartCleanup(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(time.Duration(db.GetSettingInt("cleanup_interval_minutes", 30)) * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.cleanupExpired(ctx)
 			}
 		}
-
-		// 执行清理
-		m.cleanupExpiredFiles()
-		
-		// 设置下次运行时间
-		select {
-		case <-time.After(time.Duration(cleanupInterval) * time.Minute):
-			// 继续执行
-		case <-m.stopCh:
-			// 停止信号
-			return
-		}
-	}
+	}()
 }
 
-// 清理过期文件
-func (m *Manager) cleanupExpiredFiles() {
-	log.Println("开始清理过期文件...")
-
-	// 获取文件保留时间设置
-	var setting db.Setting
-	var retentionHours int64 = 24 // 默认24小时
-	
-	if err := db.DB.Where("setting_key = ?", "file_retention_hours").First(&setting).Error; err == nil {
-		if val, err := strconv.ParseInt(setting.SettingValue, 10, 64); err == nil {
-			retentionHours = val
-		}
-	}
-
-	// 获取过期文件
-	var tasks []db.DownloadTask
-	expireTime := time.Now().Add(-time.Duration(retentionHours) * time.Hour)
-	
-	// 查询已完成且超过保留时间的下载任务
-	if err := db.DB.Where("status = ? AND completed_at < ?", "已完成", expireTime).Find(&tasks).Error; err != nil {
-		log.Printf("查询过期文件失败: %v", err)
+// cleanupExpired 清理过期文件
+func (m *Manager) cleanupExpired(ctx context.Context) {
+	var files []db.File
+	db.DB.Where("expires_at IS NOT NULL AND expires_at < ?", time.Now()).Limit(500).Find(&files)
+	if len(files) == 0 {
 		return
 	}
 
-	log.Printf("找到 %d 个过期文件", len(tasks))
-	
-	for _, task := range tasks {
-		// 检查文件是否存在
-		if _, err := os.Stat(task.FilePath); err == nil {
-			// 文件存在，删除
-			if err := os.Remove(task.FilePath); err != nil {
-				log.Printf("删除文件失败 %s: %v", task.FilePath, err)
+	provider := m.Provider()
+	removed := 0
+	for _, f := range files {
+		if provider != nil {
+			if err := provider.Delete(ctx, f.StorageKey); err != nil {
+				log.Printf("清理文件失败 %s: %v", f.StorageKey, err)
 				continue
 			}
-			
-			// 记录删除日志
-			cleanupLog := db.CleanupLog{
-				FilePath: task.FilePath,
-				FileSize: task.FileSize,
-				TaskID:   task.ID,
-				Reason:   "过期",
-				CleanedAt: time.Now(),
-			}
-			
-			if err := db.DB.Create(&cleanupLog).Error; err != nil {
-				log.Printf("记录清理日志失败: %v", err)
-			}
-			
-			// 更新任务状态
-			db.DB.Model(&task).Update("status", "已删除")
-			
-			log.Printf("已删除过期文件: %s", task.FilePath)
 		}
+		db.DB.Create(&db.CleanupLog{
+			FilePath:  f.StorageKey,
+			FileSize:  f.Size,
+			Reason:    db.ReasonExpired,
+			CleanedAt: time.Now(),
+		})
+		db.DB.Delete(&db.File{}, f.ID)
+		removed++
 	}
-	
-	log.Println("清理过期文件完成")
-	
-	// 清理空目录
-	m.cleanupEmptyDirs()
-}
-
-// 清理空目录
-func (m *Manager) cleanupEmptyDirs() {
-	// 清理用户目录中的空目录
-	userDirs, err := os.ReadDir(m.config.Paths.UserDir)
-	if err != nil {
-		log.Printf("读取用户目录失败: %v", err)
-		return
-	}
-	
-	for _, dir := range userDirs {
-		if dir.IsDir() {
-			dirPath := filepath.Join(m.config.Paths.UserDir, dir.Name())
-			if isEmpty, _ := isDirEmpty(dirPath); isEmpty {
-				// 检查用户是否仍存在
-				var count int64
-				db.DB.Model(&db.User{}).Where("username = ?", dir.Name()).Count(&count)
-				if count == 0 {
-					// 用户不存在，可以删除目录
-					if err := os.RemoveAll(dirPath); err != nil {
-						log.Printf("删除空目录失败 %s: %v", dirPath, err)
-					} else {
-						log.Printf("已删除空目录: %s", dirPath)
-					}
-				}
-			}
-		}
+	if removed > 0 {
+		log.Printf("已清理 %d 个过期文件", removed)
 	}
 }
 
-// 检查目录是否为空
-func isDirEmpty(path string) (bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, err
+// Health 健康检查
+func (m *Manager) Health(ctx context.Context) error {
+	p := m.Provider()
+	if p == nil {
+		return ErrNotFound
 	}
-	defer f.Close()
-	
-	_, err = f.Readdirnames(1)
-	if err != nil {
-		if err.Error() == "EOF" {
-			return true, nil
-		}
-		return false, err
-	}
-	
-	return false, nil
-} 
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return p.Health(ctx)
+}

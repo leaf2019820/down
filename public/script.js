@@ -1,695 +1,614 @@
-// 初始化关键 DOM 元素引用（仅保留实际使用的）
-const urlInput = document.getElementById('urlInput');
-const downloadBtn = document.getElementById('downloadBtn');
-const historyList = document.getElementById('historyList');
-const activeTasksList = document.getElementById('activeTasksList'); // 动态任务列表容器
+// ==================== 工具函数 ====================
 
-// 存储当前任务ID和定时器ID的变量（键：taskId，值：{ intervalId, domElement }）
-const activeTasks = new Map();
+function getToken() {
+  return localStorage.getItem('token') || sessionStorage.getItem('token') || '';
+}
 
-// 用户状态管理
+function authHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  const token = getToken();
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  return headers;
+}
+
+async function parseError(response, fallback) {
+  try {
+    const data = await response.json();
+    return data.error || data.message || fallback;
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function setText(id, value) {
+  const element = document.getElementById(id);
+  if (element) element.textContent = value;
+}
+
+// ==================== 用户状态 ====================
+
 const userState = {
   isLoggedIn: false,
   user: null,
-  token: null,
 
-  // 初始化用户状态
   init() {
-    const token = localStorage.getItem('token');
-    if (token) {
-      this.token = token;
+    if (getToken()) {
       this.checkLoginStatus();
     } else {
       this.updateUI();
-      // 未登录时加载公共历史记录
       loadHistory();
     }
   },
 
-  // 检查登录状态
   async checkLoginStatus() {
     try {
-      const response = await fetch('/api/auth/check', {
-        headers: {
-          'Authorization': 'Bearer ' + this.token
-        }
-      });
-      
+      const response = await fetch('/api/auth/check', { headers: authHeaders() });
       if (response.ok) {
         const data = await response.json();
         this.isLoggedIn = true;
         this.user = data.user;
         this.updateUI();
-        // 登录成功后加载用户历史记录
         loadHistory();
-      } else {
-        this.logout();
+        return;
       }
+      this.logout(true);
     } catch (error) {
       console.error('检查登录状态失败:', error);
-      this.logout();
+      loadHistory();
     }
   },
 
-  // 登录
-  async login(email, password) {
-    try {
-      const response = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ email, password })
-      });
-
-      const data = await response.json();
-      
-      if (response.ok) {
-        this.token = data.token;
-        this.user = data.user;
-        this.isLoggedIn = true;
-        localStorage.setItem('token', this.token);
-        return { success: true };
-      } else {
-        return { success: false, error: data.error };
-      }
-    } catch (error) {
-      console.error('登录失败:', error);
-      return { success: false, error: '登录失败，请稍后重试' };
-    }
-  },
-
-  // 注册
-  async register(email, password, code) {
-    try {
-      const response = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ email, password, code })
-      });
-
-      const data = await response.json();
-      
-      if (response.ok) {
-        return { success: true };
-      } else {
-        return { success: false, error: data.error };
-      }
-    } catch (error) {
-      console.error('注册失败:', error);
-      return { success: false, error: '注册失败，请稍后重试' };
-    }
-  },
-
-  // 登出
-  logout() {
-    this.token = null;
+  logout(silent) {
     this.user = null;
     this.isLoggedIn = false;
     localStorage.removeItem('token');
-    sessionStorage.removeItem('token'); // 同时清除 sessionStorage
-    this.updateUI();
-    // 登出后重新加载页面以完全清除状态
-    window.location.href = '/';
+    localStorage.removeItem('user');
+    sessionStorage.removeItem('token');
+    sessionStorage.removeItem('user');
+    if (!silent) window.location.href = '/';
   },
 
-  // 更新界面
   updateUI() {
     const authButtons = document.getElementById('authButtons');
     const userInfo = document.getElementById('userInfo');
     const username = document.getElementById('username');
 
     if (this.isLoggedIn && this.user) {
-      // 显示用户信息
       if (authButtons) authButtons.classList.add('d-none');
       if (userInfo) userInfo.classList.remove('d-none');
-      if (username) username.textContent = this.user.email;
+      if (username) username.textContent = this.user.username || this.user.email;
     } else {
-      // 显示登录注册按钮
       if (authButtons) authButtons.classList.remove('d-none');
       if (userInfo) userInfo.classList.add('d-none');
     }
   }
 };
 
-// 初始化Bootstrap组件
-document.addEventListener('DOMContentLoaded', function() {
-  // 初始化所有模态框
-  const modals = document.querySelectorAll('.modal');
-  modals.forEach(modal => {
-    new bootstrap.Modal(modal);
-  });
+// ==================== 页面启动 ====================
 
-  // 初始化Toast
+document.addEventListener('DOMContentLoaded', function () {
   const toastEl = document.getElementById('toast');
-  const toast = new bootstrap.Toast(toastEl, {
-    animation: true,
-    autohide: true,
-    delay: 3000
-  });
-
-  // 显示Toast的函数
-  window.showToast = function(message, type = 'success') {
-    const toastEl = document.getElementById('toast');
+  window.showToast = function (message, type) {
+    if (!toastEl) return;
     const toastBody = toastEl.querySelector('.toast-body');
-    toastBody.textContent = message;
-    
-    // 根据类型设置不同的背景色
-    if (type === 'success') {
-      toastEl.style.backgroundColor = '#22c55e';
-    } else if (type === 'error') {
-      toastEl.style.backgroundColor = '#ef4444';
-    } else if (type === 'warning') {
-      toastEl.style.backgroundColor = '#f59e0b';
-    }
-    
-    const toast = new bootstrap.Toast(toastEl, {
-      animation: true,
-      autohide: true,
-      delay: 3000
-    });
-    toast.show();
+    if (toastBody) toastBody.textContent = message;
+    toastEl.style.backgroundColor = type === 'error' ? '#ef4444'
+      : type === 'warning' ? '#f59e0b' : '#22c55e';
+    new bootstrap.Toast(toastEl, { animation: true, autohide: true, delay: 3000 }).show();
   };
-});
 
-// 页面加载完成后初始化用户状态
-document.addEventListener('DOMContentLoaded', () => {
   userState.init();
-  
-  // 绑定登出按钮事件
+
   const logoutBtn = document.getElementById('logoutBtn');
   if (logoutBtn) {
-    logoutBtn.addEventListener('click', () => {
-      userState.logout();
-      showToast('已退出登录', 'success');
-    });
+    logoutBtn.addEventListener('click', function () { userState.logout(); });
   }
+
+  initSystemMonitor();
 });
 
-// 登录表单提交
-const loginForm = document.getElementById('loginForm');
-if (loginForm) {
-  loginForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const email = document.getElementById('email').value;
-    const password = document.getElementById('password').value;
+// ==================== 下载任务 ====================
 
-    const result = await userState.login(email, password);
-    if (result.success) {
-      showToast('登录成功', 'success');
-      // 登录成功后重定向到首页
-      window.location.href = '/';
-    } else {
-      showToast(result.error, 'error');
-    }
-  });
+const urlInput = document.getElementById('urlInput');
+const downloadBtn = document.getElementById('downloadBtn');
+const historyList = document.getElementById('historyList');
+const activeTasksList = document.getElementById('activeTasksList');
+
+// taskId -> { intervalId, domElement }
+const activeTasks = new Map();
+
+const EMPTY_TASKS_HTML = '<div class="empty-tasks text-center py-4">'
+  + '<i class="bi bi-inbox text-muted" style="font-size: 2rem;"></i>'
+  + '<p class="text-muted mt-2 mb-0">当前暂无下载任务</p></div>';
+
+function showEmptyTasks() {
+  if (activeTasksList) activeTasksList.innerHTML = EMPTY_TASKS_HTML;
 }
 
-// 注册表单提交
-const registerForm = document.getElementById('registerForm');
-if (registerForm) {
-  registerForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const email = document.getElementById('email').value;
-    const password = document.getElementById('password').value;
-    const code = document.getElementById('verifyCode').value;
+if (activeTasksList) showEmptyTasks();
 
-    const result = await userState.register(email, password, code);
-    if (result.success) {
-      showToast('注册成功，请登录', 'success');
-      // 注册成功后重定向到登录页面
-      window.location.href = '/auth/login.html';
-    } else {
-      showToast(result.error, 'error');
-    }
-  });
-}
-
-// 下载按钮点击事件（核心逻辑）
-downloadBtn.addEventListener('click', async () => {
-  const input = urlInput.value.trim();
-  if (!input) {
-    showInputAlert('请输入下载链接');
-    return;
-  }
-
-  // 分割并过滤空行
-  const urls = input.split('\n').map(url => url.trim()).filter(url => url);
-  if (urls.length === 0) {
-    showInputAlert('请输入有效的下载链接');
-    return;
-  }
-
-  // 验证URL格式（必须以http/https开头）
-  const invalidUrls = urls.filter(url => !/^https?:\/\//i.test(url));
-  if (invalidUrls.length > 0) {
-    showInputAlert(`以下链接格式不正确（需以http/https开头）：\n${invalidUrls.join('\n')}`);
-    return;
-  }
-
-  urlInput.value = ''; // 清空输入框
-
-  // 获取 token
-  const token = localStorage.getItem('token') || sessionStorage.getItem('token');
-  const headers = {
-    'Content-Type': 'application/json'
-  };
-  if (token) {
-    headers['Authorization'] = 'Bearer ' + token;
-  }
-
-  // 批量启动下载任务
-  for (const url of urls) {
-    try {
-      console.log('开始下载:', url);
-      const response = await fetch('/download', {
-        method: 'POST',
-        headers: headers,
-        body: JSON.stringify({ url })
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || '下载请求失败');
-      }
-
-      const { taskId, filename } = await response.json();
-      console.log('下载任务创建成功:', { taskId, filename });
-      
-      // 创建任务元素并添加到列表
-      const taskElement = createTaskElement(taskId, filename);
-      activeTasksList.appendChild(taskElement);
-      
-      // 启动进度跟踪
-      const intervalId = trackProgress(taskId, taskElement);
-      activeTasks.set(taskId, { intervalId, domElement: taskElement });
-    } catch (error) {
-      console.error('下载请求失败:', error);
-      showToast(`下载失败: ${error.message}`, 'error');
-    }
-  }
-});
-
-// 输入提示模态框（复用现有结构）
 function showInputAlert(message) {
-  const inputAlertModal = document.getElementById('inputAlertModal');
-  const alertContent = inputAlertModal.querySelector('p');
-  alertContent.textContent = message;
-  inputAlertModal.style.display = 'flex';
-  
-  // 统一使用 addEventListener 绑定事件
-  const confirmBtn = inputAlertModal.querySelector('.input-alert-confirm-btn');
-  confirmBtn.addEventListener('click', () => inputAlertModal.style.display = 'none');
-  inputAlertModal.addEventListener('click', (e) => {
-    if (e.target === inputAlertModal) inputAlertModal.style.display = 'none';
+  const modalEl = document.getElementById('inputAlertModal');
+  if (!modalEl) {
+    showToast(message, 'warning');
+    return;
+  }
+  const content = modalEl.querySelector('.input-alert-message');
+  if (content) content.textContent = message;
+  bootstrap.Modal.getOrCreateInstance(modalEl).show();
+}
+
+if (downloadBtn) {
+  downloadBtn.addEventListener('click', async function () {
+    const input = urlInput.value.trim();
+    if (!input) {
+      showInputAlert('请输入下载链接');
+      return;
+    }
+
+    const urls = input.split(/\r?\n/).map(function (u) { return u.trim(); }).filter(Boolean);
+    if (urls.length === 0) {
+      showInputAlert('请输入有效的下载链接');
+      return;
+    }
+
+    const invalid = urls.filter(function (u) { return !/^https?:\/\//i.test(u); });
+    if (invalid.length > 0) {
+      showInputAlert('以下链接格式不正确（需以 http/https 开头）：\n' + invalid.join('\n'));
+      return;
+    }
+
+    urlInput.value = '';
+
+    for (const url of urls) {
+      try {
+        const response = await fetch('/download', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ url: url })
+        });
+
+        if (!response.ok) throw new Error(await parseError(response, '下载请求失败'));
+
+        const data = await response.json();
+        const taskElement = createTaskElement(data.taskId, data.filename);
+        if (activeTasksList) activeTasksList.appendChild(taskElement);
+
+        const intervalId = trackProgress(data.taskId, taskElement);
+        activeTasks.set(data.taskId, { intervalId: intervalId, domElement: taskElement });
+      } catch (error) {
+        console.error('下载请求失败:', error);
+        showToast(error.message, 'error');
+      }
+    }
+  });
+}
+function createTaskElement(taskId, filename) {
+  if (activeTasks.size === 0 && activeTasksList) activeTasksList.innerHTML = '';
+
+  const taskElement = document.createElement('div');
+  taskElement.className = 'active-task';
+  taskElement.innerHTML = '<div class="task-header">'
+    + '<span class="task-filename"></span>'
+    + '<button class="cancel-btn" data-task-id="' + taskId + '">'
+    + '<i class="bi bi-x-circle me-1"></i>取消</button></div>'
+    + '<div class="progress-bar"><div class="progress" style="width: 0%"></div></div>'
+    + '<div class="progress-info">'
+    + '<span>已下载：<span class="percent">0%</span></span>'
+    + '<span>速度：<span class="speed">0MB/s</span></span>'
+    + '<span>预计完成：<span class="eta">未知</span></span>'
+    + '<span>总大小：<span class="totalSize">0MB</span></span>'
+    + '</div>';
+
+  // 用 textContent 写入文件名，避免 XSS
+  const nameEl = taskElement.querySelector('.task-filename');
+  if (nameEl) nameEl.textContent = filename;
+
+  bindCancelTaskEvent(taskId, taskElement.querySelector('.cancel-btn'));
+  return taskElement;
+}
+
+function bindCancelTaskEvent(taskId, cancelBtn) {
+  if (!cancelBtn) return;
+
+  cancelBtn.addEventListener('click', function () {
+    const modalEl = document.getElementById('cancelModal');
+    if (!modalEl) {
+      confirmCancel(taskId);
+      return;
+    }
+
+    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+    const confirmBtn = document.getElementById('cancelModalConfirm');
+    if (confirmBtn) {
+      const fresh = confirmBtn.cloneNode(true);
+      confirmBtn.parentNode.replaceChild(fresh, confirmBtn);
+      fresh.addEventListener('click', function () {
+        modal.hide();
+        confirmCancel(taskId);
+      });
+    }
+    modal.show();
   });
 }
 
-// 进度跟踪逻辑（核心）
+async function confirmCancel(taskId) {
+  try {
+    const response = await fetch('/cancel-download/' + encodeURIComponent(taskId), {
+      method: 'DELETE',
+      headers: authHeaders()
+    });
+    if (!response.ok) throw new Error(await parseError(response, '取消失败'));
+
+    const task = activeTasks.get(taskId);
+    if (task) {
+      clearInterval(task.intervalId);
+      activeTasks.delete(taskId);
+      if (task.domElement) task.domElement.remove();
+      if (activeTasks.size === 0) showEmptyTasks();
+    }
+    loadHistory();
+    showToast('任务已取消', 'warning');
+  } catch (error) {
+    console.error('取消失败:', error);
+    showToast('取消失败：' + error.message, 'error');
+  }
+}
+
+// 终态判断：避免对已结束的任务无限轮询
+function isTerminalStatus(status) {
+  return status === 'completed' || status === 'failed' || status === 'cancelled'
+    || status === 'not_found' || status === 'forbidden' || status === 'error';
+}
+
+function stopTracking(taskId, taskElement) {
+  const task = activeTasks.get(taskId);
+  if (task) clearInterval(task.intervalId);
+  activeTasks.delete(taskId);
+  if (taskElement) taskElement.remove();
+  if (activeTasks.size === 0) showEmptyTasks();
+}
+
 function trackProgress(taskId, taskElement) {
-  // 保存定时器 ID
-  const intervalId = setInterval(async () => {
+  const intervalId = setInterval(async function () {
     try {
-      // 获取 token 并添加认证头
-      const token = localStorage.getItem('token');
-      const headers = {};
-      if (token) {
-        headers['Authorization'] = 'Bearer ' + token;
-      }
-      
-      const response = await fetch(`/progress/${taskId}`, { headers });
+      const response = await fetch('/progress/' + encodeURIComponent(taskId), { headers: authHeaders() });
       if (!response.ok) throw new Error('获取进度失败');
-      
+
       const progress = await response.json();
-      
-      // 从动态元素中获取子节点（避免全局变量）
+
+      if (progress.status === 'completed') {
+        stopTracking(taskId, taskElement);
+        loadHistory();
+        showToast('下载完成', 'success');
+        return;
+      }
+
+      if (isTerminalStatus(progress.status)) {
+        stopTracking(taskId, taskElement);
+        loadHistory();
+        if (progress.status === 'failed') {
+          showToast('下载失败：' + (progress.error || '未知错误'), 'error');
+        } else if (progress.status === 'cancelled') {
+          showToast('任务已取消', 'warning');
+        } else {
+          showToast(progress.error || '任务不存在', 'error');
+        }
+        return;
+      }
+
       const percentSpan = taskElement.querySelector('.percent');
       const speedSpan = taskElement.querySelector('.speed');
       const progressBar = taskElement.querySelector('.progress');
       const etaSpan = taskElement.querySelector('.eta');
       const totalSizeSpan = taskElement.querySelector('.totalSize');
 
-      if (progress.status === 'completed') {
-        clearInterval(intervalId); // 显式清除当前定时器
-        activeTasks.delete(taskId);
-        taskElement.remove();
-        
-        // 检查是否还有其他任务
-        if (activeTasks.size === 0) {
-          // 如果没有其他任务，显示空状态
-          activeTasksList.innerHTML = `
-            <div class="empty-tasks text-center py-4">
-              <i class="bi bi-inbox text-muted" style="font-size: 2rem;"></i>
-              <p class="text-muted mt-2 mb-0">当前暂无下载任务</p>
-            </div>
-          `;
-        }
-        
-        loadHistory(); // 刷新历史记录
-        showToast('下载完成', 'success');
-        return;
-      }
+      const total = progress.total || 0;
+      const loaded = progress.loaded || 0;
+      const speed = progress.speed || 0;
 
-      // 计算总大小（MB）
-      const totalSizeMB = progress.total ? (progress.total / 1024 / 1024).toFixed(2) : '未知';
-      
-      // 计算预计完成时间
-      const remainingBytes = (progress.total || 0) - progress.loaded;
-      const speedBytesPerSecond = progress.speed * 1024 * 1024;
-      const totalSeconds = speedBytesPerSecond > 0 ? Math.floor(remainingBytes / speedBytesPerSecond) : 0;
+      const totalSizeMB = total > 0 ? (total / 1024 / 1024).toFixed(2) : '未知';
+      const remaining = total - loaded;
+      const speedBytes = speed * 1024 * 1024;
+      const seconds = speedBytes > 0 && remaining > 0 ? Math.floor(remaining / speedBytes) : 0;
 
-      // 格式化预计时间
-      let eta;
-      if (totalSeconds <= 0) {
-        eta = '未知';
-      } else {
-        const hours = Math.floor(totalSeconds / 3600);
-        const minutes = Math.floor((totalSeconds % 3600) / 60);
-        const seconds = totalSeconds % 60;
+      let eta = '未知';
+      if (seconds > 0) {
+        const h = Math.floor(seconds / 3600);
+        const m = Math.floor((seconds % 3600) / 60);
+        const s = seconds % 60;
         const parts = [];
-        if (hours > 0) parts.push(`${hours}小时`);
-        if (minutes > 0) parts.push(`${minutes}分钟`);
-        parts.push(`${seconds}秒`);
+        if (h > 0) parts.push(h + '小时');
+        if (m > 0) parts.push(m + '分钟');
+        parts.push(s + '秒');
         eta = parts.join('');
       }
 
-      // 更新界面
-      let percent;
-      if (progress.total > 0) {
-        // 如果有总大小，计算百分比
-        percent = Math.min(100, Math.round((progress.loaded / progress.total) * 100));
-      } else {
-        // 如果没有总大小，显示已下载大小
-        percent = 0;
-      }
+      const percent = total > 0
+        ? Math.min(100, Math.round((loaded / total) * 100))
+        : (progress.percent || 0);
 
-      // 更新进度条（确保从0开始）
-      if (!progressBar.style.width || progressBar.style.width === '100%') {
-        progressBar.style.width = '0%';
+      if (progressBar) {
+        progressBar.style.width = percent + '%';
+        progressBar.setAttribute('aria-valuenow', percent);
       }
-      progressBar.style.width = `${percent}%`;
-      progressBar.setAttribute('aria-valuenow', percent);
-      
-      // 更新其他信息
-      totalSizeSpan.textContent = `${totalSizeMB}MB`;
-      etaSpan.textContent = eta;
-      speedSpan.textContent = `${progress.speed} MB/s`;
-      percentSpan.textContent = progress.total > 0 ? 
-        `${percent}%` : 
-        `${(progress.loaded / 1024 / 1024).toFixed(2)} MB`;
+      if (totalSizeSpan) totalSizeSpan.textContent = totalSizeMB + 'MB';
+      if (etaSpan) etaSpan.textContent = eta;
+      if (speedSpan) speedSpan.textContent = speed + ' MB/s';
+      if (percentSpan) {
+        percentSpan.textContent = total > 0 ? percent + '%' : (loaded / 1024 / 1024).toFixed(2) + ' MB';
+      }
     } catch (error) {
       console.error('获取进度失败:', error);
-      clearInterval(intervalId);
-      showToast('获取进度失败', 'error');
+      stopTracking(taskId, taskElement);
     }
-  }, 500);
-  return intervalId; // 返回定时器 ID 供外部管理
+  }, 1000);
+
+  return intervalId;
+}
+// ==================== 历史记录 ====================
+
+const STATUS_TEXT = {
+  downloading: '下载中',
+  completed: '下载完成',
+  failed: '下载失败',
+  cancelled: '已取消',
+  not_found: '未找到'
+};
+
+function buildTextP(iconClass, text) {
+  const p = document.createElement('p');
+  const icon = document.createElement('i');
+  icon.className = iconClass;
+  p.appendChild(icon);
+  p.appendChild(document.createTextNode(' ' + text));
+  return p;
 }
 
-// 加载下载历史（核心）
 async function loadHistory() {
+  if (!historyList) return;
+
   try {
-    // 获取 token
-    const token = localStorage.getItem('token');
-    const headers = {
-      'Content-Type': 'application/json'
-    };
-    if (token) {
-      headers['Authorization'] = 'Bearer ' + token;
-    }
+    const response = await fetch('/history', { headers: authHeaders() });
+    if (!response.ok) throw new Error('获取历史记录失败');
 
-    console.log('加载历史记录:', {
-      hasToken: !!token
-    });
-
-    const response = await fetch('/history', { headers });
-    
-    if (!response.ok) {
-      throw new Error('获取历史记录失败');
-    }
-    
     const history = await response.json();
-  
-    if (history.length === 0) {
-      historyList.innerHTML = `
-        <div class="empty-history">
-          <i class="bi bi-inbox"></i>
-          <p>暂无下载记录</p>
-        </div>
-      `;
+
+    if (!Array.isArray(history) || history.length === 0) {
+      historyList.innerHTML = '<div class="empty-history"><i class="bi bi-inbox"></i><p>暂无下载记录</p></div>';
       return;
     }
 
-    const statusMap = { 
-      downloading: '下载中', 
-      completed: '下载完成', 
-      failed: '下载失败', 
-      cancelled: '已取消', 
-      not_found: '未找到' 
-    };
-
-    // 使用 DocumentFragment 提高性能
-    const fragment = document.createDocumentFragment();
-    
-    history.forEach(item => {
-      const historyItem = document.createElement('div');
-      historyItem.className = 'history-item';
-      historyItem.innerHTML = `
-      <div class="history-info">
-          <p class="filename">
-            <i class="bi bi-file-earmark"></i>
-            ${item.filename}
-          </p>
-          <p>
-            <i class="bi bi-hdd"></i>
-            文件大小：${item.size || '未知'}MB
-          </p>
-          <p>
-            <i class="bi bi-clock-history"></i>
-            时间：${new Date(item.timestamp).toLocaleString()}
-          </p>
-          <p>
-            <i class="bi bi-link-45deg"></i>
-            原地址：${item.url}
-          </p>
-          <p class="status ${item.status}">
-            <i class="bi bi-${item.status === 'completed' ? 'check-circle' : 
-                            item.status === 'failed' ? 'x-circle' : 
-                            'arrow-repeat'}"></i>
-            ${statusMap[item.status] || item.status}
-          </p>
-      </div>
-      <div class="history-actions">
-        ${item.status === 'completed' ? 
-          `<a href="/download-file/${encodeURIComponent(item.filename)}" class="download-link">
-              <i class="bi bi-download"></i>
-              下载到本地
-          </a>` : 
-          ''}
-        <button class="delete-btn" data-id="${item.id}">
-            <i class="bi bi-trash"></i>
-            删除文件
-        </button>
-      </div>
-      `;
-      fragment.appendChild(historyItem);
-    });
-
-    // 清空并添加新内容
     historyList.innerHTML = '';
-    historyList.appendChild(fragment);
+    const fragment = document.createDocumentFragment();
 
-    // 移除旧的事件监听器
-    const oldHandler = historyList.getAttribute('data-delete-handler');
-    if (oldHandler) {
-      historyList.removeEventListener('click', window[oldHandler]);
-    }
+    history.forEach(function (item) {
+      const element = document.createElement('div');
+      element.className = 'history-item';
 
-    // 创建新的事件处理函数
-    const handlerName = 'deleteHandler_' + Date.now();
-    window[handlerName] = async (e) => {
-      const deleteBtn = e.target.closest('.delete-btn');
-      if (!deleteBtn) return;
+      const info = document.createElement('div');
+      info.className = 'history-info';
 
-      const taskId = deleteBtn.dataset.id;
-      const deleteModal = document.getElementById('deleteModal');
-      
-      // 获取或创建模态框实例
-      let modal = bootstrap.Modal.getInstance(deleteModal);
-      if (!modal) {
-        modal = new bootstrap.Modal(deleteModal);
+      const nameP = document.createElement('p');
+      nameP.className = 'filename';
+      const nameIcon = document.createElement('i');
+      nameIcon.className = 'bi bi-file-earmark';
+      nameP.appendChild(nameIcon);
+      nameP.appendChild(document.createTextNode(' ' + (item.filename || '')));
+      info.appendChild(nameP);
+
+      info.appendChild(buildTextP('bi bi-hdd', '文件大小：' + (item.size || '0.00') + 'MB'));
+      info.appendChild(buildTextP('bi bi-clock-history', '时间：' + new Date(item.timestamp).toLocaleString()));
+      info.appendChild(buildTextP('bi bi-link-45deg', '原地址：' + (item.url || '')));
+
+      const statusP = document.createElement('p');
+      statusP.className = 'status ' + item.status;
+      const statusIcon = document.createElement('i');
+      statusIcon.className = 'bi ' + (item.status === 'completed' ? 'bi-check-circle'
+        : item.status === 'failed' ? 'bi-x-circle' : 'bi-arrow-repeat');
+      statusP.appendChild(statusIcon);
+      statusP.appendChild(document.createTextNode(' ' + (STATUS_TEXT[item.status] || item.status)));
+      info.appendChild(statusP);
+
+      const actions = document.createElement('div');
+      actions.className = 'history-actions';
+
+      if (item.status === 'completed') {
+        const link = document.createElement('a');
+        link.className = 'download-link';
+        link.href = '/download-file/' + encodeURIComponent(item.filename);
+        const icon = document.createElement('i');
+        icon.className = 'bi bi-download';
+        link.appendChild(icon);
+        link.appendChild(document.createTextNode(' 下载到本地'));
+        actions.appendChild(link);
       }
 
-      // 移除旧的事件监听器
-      const oldConfirmBtn = document.getElementById('deleteModalConfirm');
-      const newConfirmBtn = oldConfirmBtn.cloneNode(true);
-      oldConfirmBtn.parentNode.replaceChild(newConfirmBtn, oldConfirmBtn);
-      
-      // 绑定新的确认事件
-      newConfirmBtn.addEventListener('click', async () => {
-        try {
-          // 获取 token
-          const token = localStorage.getItem('token');
-          const headers = {
-            'Content-Type': 'application/json'
-          };
-          if (token) {
-            headers['Authorization'] = 'Bearer ' + token;
-          }
+      const deleteBtn = document.createElement('button');
+      deleteBtn.className = 'delete-btn';
+      deleteBtn.dataset.id = item.id;
+      const trash = document.createElement('i');
+      trash.className = 'bi bi-trash';
+      deleteBtn.appendChild(trash);
+      deleteBtn.appendChild(document.createTextNode(' 删除文件'));
+      actions.appendChild(deleteBtn);
 
-          console.log('发送删除请求:', {
-            taskId,
-            hasToken: !!token
-          });
+      element.appendChild(info);
+      element.appendChild(actions);
+      fragment.appendChild(element);
+    });
 
-          const response = await fetch(`/delete-record/${taskId}`, { 
-            method: 'DELETE',
-            headers: headers
-          });
-
-          if (!response.ok) {
-            const errorData = await response.json().catch(() => ({ error: '删除失败' }));
-            throw new Error(errorData.error || '删除失败');
-          }
-          
-          // 先关闭模态框
-          modal.hide();
-          
-          // 等待模态框完全关闭后再刷新历史记录
-          setTimeout(() => {
-            loadHistory();
-            showToast('删除成功', 'success');
-          }, 150);
-        } catch (error) {
-          console.error('删除失败:', error);
-          showToast(`删除失败：${error.message}`, 'error');
-          modal.hide();
-        }
-      });
-
-      // 显示模态框
-      modal.show();
-    };
-
-    // 保存事件处理函数的引用
-    historyList.setAttribute('data-delete-handler', handlerName);
-    historyList.addEventListener('click', window[handlerName]);
+    historyList.appendChild(fragment);
   } catch (error) {
     console.error('加载历史记录失败:', error);
     showToast('加载历史记录失败', 'error');
   }
 }
 
-// 取消任务逻辑（核心）
-function bindCancelTaskEvent(taskId, cancelBtn) {
-  cancelBtn.addEventListener('click', async () => {
-    const cancelModal = document.getElementById('cancelModal');
-    const modal = new bootstrap.Modal(cancelModal);
+// 事件委托：历史记录区只绑定一次
+if (historyList) {
+  historyList.addEventListener('click', function (event) {
+    const deleteBtn = event.target.closest('.delete-btn');
+    if (!deleteBtn) return;
+
+    const taskId = deleteBtn.dataset.id;
+    const modalEl = document.getElementById('deleteModal');
+    if (!modalEl) {
+      performDelete(taskId);
+      return;
+    }
+
+    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+    const confirmBtn = document.getElementById('deleteModalConfirm');
+    if (confirmBtn) {
+      const fresh = confirmBtn.cloneNode(true);
+      confirmBtn.parentNode.replaceChild(fresh, confirmBtn);
+      fresh.addEventListener('click', function () {
+        modal.hide();
+        performDelete(taskId);
+      });
+    }
     modal.show();
-
-    // 确认取消逻辑
-    const confirmCancel = async () => {
-      try {
-        // 获取 token 并添加认证头
-        const token = localStorage.getItem('token');
-        const headers = {};
-        if (token) {
-          headers['Authorization'] = 'Bearer ' + token;
-        }
-        
-        const response = await fetch(`/cancel-download/${taskId}`, { 
-          method: 'DELETE',
-          headers: headers
-        });
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({ error: '取消失败' }));
-          throw new Error(errorData.error || '取消失败');
-        }
-        
-        // 清理前端状态
-        const task = activeTasks.get(taskId);
-        if (task) {
-          clearInterval(task.intervalId);
-          activeTasks.delete(taskId);
-          task.domElement.remove();
-          
-          // 如果删除后没有任务了，显示空状态
-          if (activeTasks.size === 0) {
-            activeTasksList.innerHTML = `
-              <div class="empty-tasks text-center py-4">
-                <i class="bi bi-inbox text-muted" style="font-size: 2rem;"></i>
-                <p class="text-muted mt-2 mb-0">当前暂无下载任务</p>
-              </div>
-            `;
-          }
-          
-          loadHistory();
-        }
-        
-        showToast('任务已取消', 'warning');
-      } catch (error) {
-        console.error('取消失败:', error);
-        showToast(`取消失败：${error.message}`, 'error');
-      }
-      modal.hide();
-    };
-
-    // 绑定确认按钮事件
-    const confirmBtn = document.getElementById('cancelModalConfirm');
-    const cancelBtn = document.getElementById('cancelModalCancel');
-    
-    // 移除旧的事件监听器
-    const newConfirmBtn = confirmBtn.cloneNode(true);
-    confirmBtn.parentNode.replaceChild(newConfirmBtn, confirmBtn);
-    newConfirmBtn.addEventListener('click', confirmCancel);
-    
-    // 绑定取消按钮事件
-    cancelBtn.onclick = () => modal.hide();
   });
 }
 
-// 创建任务元素（核心）
-function createTaskElement(taskId, filename) {
-  // 如果是第一个任务，清空任务列表（包括空状态提示）
-  if (activeTasks.size === 0) {
-    activeTasksList.innerHTML = '';
+async function performDelete(taskId) {
+  try {
+    const response = await fetch('/delete-record/' + encodeURIComponent(taskId), {
+      method: 'DELETE',
+      headers: authHeaders()
+    });
+    if (!response.ok) throw new Error(await parseError(response, '删除失败'));
+
+    loadHistory();
+    showToast('删除成功', 'success');
+  } catch (error) {
+    console.error('删除失败:', error);
+    showToast('删除失败：' + error.message, 'error');
+  }
+}
+// ==================== 系统监控 ====================
+
+let systemMonitorInterval = null;
+
+function initSystemMonitor() {
+  loadSystemStatus();
+  systemMonitorInterval = setInterval(loadSystemStatus, 5000);
+}
+
+async function loadSystemStatus() {
+  try {
+    const response = await fetch('/api/monitor/system');
+    if (!response.ok) throw new Error('获取系统状态失败');
+    updateSystemStatusUI(await response.json());
+  } catch (error) {
+    console.error('加载系统状态失败:', error);
+    updateSystemStatusError();
+  }
+}
+
+function updateSystemStatusUI(status) {
+  const cpuUsage = document.getElementById('cpu-usage');
+  if (cpuUsage) {
+    cpuUsage.innerHTML = status.cpu_usage.toFixed(1) + '% <small class="text-muted">(' + status.cpu_cores + '核)</small>';
+    cpuUsage.className = 'fw-bold ' + getUsageColorClass(status.cpu_usage);
   }
 
-  const taskElement = document.createElement('div');
-  taskElement.className = 'active-task';
-  taskElement.innerHTML = `
-    <div class="task-header">
-      <span class="task-filename">${filename}</span>
-      <button class="cancel-btn" data-task-id="${taskId}">
-        <i class="bi bi-x-circle me-1"></i>取消
-      </button>
-    </div>
-    <div class="progress-bar">
-      <div class="progress" style="width: 0%"></div>
-    </div>
-    <div class="progress-info">
-      <span>已下载：<span class="percent">0%</span></span>
-      <span>速度：<span class="speed">0MB/s</span></span>
-      <span>预计完成：<span class="eta">未知</span></span>
-      <span>总大小：<span class="totalSize">0MB</span></span>
-    </div>
-  `;
+  const memoryUsage = document.getElementById('memory-usage');
+  if (memoryUsage) {
+    memoryUsage.innerHTML = status.memory_usage.toFixed(1) + '% <small class="text-muted">('
+      + (status.memory_total / 1024 / 1024 / 1024).toFixed(1) + 'GB)</small>';
+    memoryUsage.className = 'fw-bold ' + getUsageColorClass(status.memory_usage);
+  }
 
-  // 绑定取消按钮事件
-  const cancelBtn = taskElement.querySelector('.cancel-btn');
-  bindCancelTaskEvent(taskId, cancelBtn);
+  const diskUsage = document.getElementById('disk-usage');
+  if (diskUsage) {
+    diskUsage.innerHTML = status.disk_usage.toFixed(1) + '% <small class="text-muted">('
+      + (status.disk_total / 1024 / 1024 / 1024).toFixed(1) + 'GB)</small>';
+    diskUsage.className = 'fw-bold ' + getUsageColorClass(status.disk_usage);
+  }
 
-  return taskElement;
+  setText('active-tasks', status.active_tasks);
+  setText('hostname', status.hostname || '--');
+  setText('app-uptime', formatUptime(status.app_uptime));
+  setText('goroutines', status.goroutines);
+  setText('total-tasks', status.total_tasks);
+
+  updateLocationInfo(status.location);
 }
 
-// 初始化显示空状态
-if (activeTasks.size === 0) {
-  activeTasksList.innerHTML = `
-    <div class="empty-tasks text-center py-4">
-      <i class="bi bi-inbox text-muted" style="font-size: 2rem;"></i>
-      <p class="text-muted mt-2 mb-0">当前暂无下载任务</p>
-    </div>
-  `;
+function updateSystemStatusError() {
+  ['cpu-usage', 'memory-usage', 'disk-usage', 'active-tasks',
+    'hostname', 'app-uptime', 'goroutines', 'total-tasks'].forEach(function (id) {
+    const element = document.getElementById(id);
+    if (!element) return;
+    element.textContent = '--';
+    element.className = element.className.replace(/(^|\s)(high|medium|low)(\s|$)/g, ' ');
+  });
 }
+
+function getUsageColorClass(usage) {
+  if (usage >= 80) return 'high';
+  if (usage >= 60) return 'medium';
+  return 'low';
+}
+
+function formatUptime(seconds) {
+  if (!seconds || seconds < 0) return '--';
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return days + '天' + hours + '时';
+  if (hours > 0) return hours + '时' + minutes + '分';
+  return minutes + '分钟';
+}
+
+function updateLocationInfo(location) {
+  const footerLocation = document.getElementById('footer-location');
+  if (!footerLocation) return;
+
+  if (!location) {
+    footerLocation.style.display = 'none';
+    return;
+  }
+
+  const text = getLocationString(location);
+  if (text) {
+    footerLocation.textContent = ' · ' + getCountryFlag(location.countryCode) + ' ' + text;
+    footerLocation.style.display = 'inline';
+  } else {
+    footerLocation.style.display = 'none';
+  }
+}
+
+
+// 国家/地区旗帜：用区域指示符号码点生成，避免源码里出现生僻字符
+function getCountryFlag(countryCode) {
+  if (!countryCode) return GLOBE;
+  const code = String(countryCode).toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) return GLOBE;
+  const base = 0x1F1E6;
+  return String.fromCodePoint(
+    base + (code.charCodeAt(0) - 65),
+    base + (code.charCodeAt(1) - 65)
+  );
+}
+
+const GLOBE = String.fromCodePoint(0x1F30D);
+function getLocationString(location) {
+  if (!location) return '';
+  if (location.city && location.regionName && location.country) {
+    return location.city + ', ' + location.regionName + ', ' + location.country;
+  }
+  if (location.city && location.country) {
+    return location.city + ', ' + location.country;
+  }
+  return location.country || '';
+}
+
+// 页面卸载时清理定时器
+window.addEventListener('beforeunload', function () {
+  if (systemMonitorInterval) clearInterval(systemMonitorInterval);
+  activeTasks.forEach(function (task) { clearInterval(task.intervalId); });
+  activeTasks.clear();
+});

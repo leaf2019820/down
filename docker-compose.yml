@@ -1,78 +1,111 @@
-version: '3.8'
+# 一条命令启动：docker compose up -d
+# 数据库账号密码已内置默认值，无需任何配置即可运行；
+# 如需修改，把 .env.example 复制为 .env 后调整即可。
 
 services:
-  # MySQL 数据库
+  # 内置 MySQL（默认启动，保证一条命令可用）
+  # 若要使用外部数据库，改用：
+  #   docker compose -f docker-compose.yml -f docker-compose.external-db.yml up -d
   mysql:
     image: mysql:8.0
-    container_name: downloader-mysql
+    container_name: down-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: 123456
-      MYSQL_DATABASE: down
-      MYSQL_USER: downloader
-      MYSQL_PASSWORD: downloader123
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-down_default_pwd}
+      MYSQL_ROOT_HOST: "%"
+      MYSQL_DATABASE: ${DB_NAME:-down}
       TZ: Asia/Shanghai
-    ports:
-      - "3306:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+      - --max_connections=200
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./down.sql:/docker-entrypoint-initdb.d/init.sql
-    networks:
-      - downloader-network
+      # 首次启动自动建表（服务端 AutoMigrate 也会补齐后续变更）
+      - ./down.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
-      timeout: 20s
-      retries: 10
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - down-net
 
-  # 文件下载器应用
-  downloader:
-    build: .
-    container_name: downloader-app
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 只用 alpine 一个基础镜像；nodejs/npm 由 apk 安装，Go 从国内镜像下载
+        ALPINE_BASE: ${ALPINE_BASE:-alpine:3.20}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        GO_VERSION: ${GO_VERSION:-1.23.4}
+        GO_MIRROR: ${GO_MIRROR:-https://mirrors.aliyun.com/golang}
+        ALPINE_MIRROR_HOST: ${ALPINE_MIRROR_HOST:-mirrors.aliyun.com}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
+    # 本地构建优先，不要先去 Docker Hub 找 down/downloader:latest（会白等 1 分钟）
+    pull_policy: build
+    image: down/downloader:latest
+    container_name: down-app
     restart: unless-stopped
     depends_on:
       mysql:
         condition: service_healthy
     environment:
-      - TZ=Asia/Shanghai
-    ports:
-      - "3000:3000"
-    volumes:
-      - ./downloads:/app/downloads
-      - ./data:/app/data
-      - ./temp:/app/temp
-      - ./logs:/app/logs
-      - ./config.yaml:/app/config.yaml
-    networks:
-      - downloader-network
-    healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
+      SERVER_PORT: 3000
+      SERVER_ENV: production
 
-  # Nginx 反向代理（可选）
-  nginx:
-    image: nginx:alpine
-    container_name: downloader-nginx
-    restart: unless-stopped
-    depends_on:
-      - downloader
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: root
+      DB_PASSWORD: ${DB_PASSWORD:-down_default_pwd}
+      DB_NAME: ${DB_NAME:-down}
+
+      # 留空则容器首次启动自动生成并持久化到 data 卷
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7}
+
+      # 邮箱配置留空时自动进入开发模式：验证码打印在容器日志里
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-文件下载器}
+      SMTP_DEV_MODE: ${SMTP_DEV_MODE:-}
+
+      AMAP_API_KEY: ${AMAP_API_KEY:-}
+
+      MAX_CONCURRENT_DOWNLOADS: ${MAX_CONCURRENT_DOWNLOADS:-5}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-2048}
+      FILE_RETENTION_HOURS: ${FILE_RETENTION_HOURS:-24}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-120}
+      ALLOW_ANONYMOUS_DOWNLOAD: ${ALLOW_ANONYMOUS_DOWNLOAD:-true}
+      ALLOW_PRIVATE_IP_DOWNLOAD: ${ALLOW_PRIVATE_IP_DOWNLOAD:-false}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+      VERIFY_MAIL_URL: ${VERIFY_MAIL_URL:-}
+      VERIFY_MAIL_KEY: ${VERIFY_MAIL_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      TOKEN_MAX_AGE_MINUTES: ${TOKEN_MAX_AGE_MINUTES:-0}
+      TZ: Asia/Shanghai
     ports:
-      - "80:80"
-      - "443:443"
+      - "${APP_PORT:-3000}:3000"
     volumes:
-      - ./nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./ssl:/etc/nginx/ssl:ro
+      - app_data:/app/data
+      - app_downloads:/app/downloads
+      - app_temp:/app/temp
+      # 想在宿主机看到下载文件时，改成下面这种绑定挂载（注意目录权限）：
+      # - ./downloads:/app/downloads
     networks:
-      - downloader-network
-    profiles:
-      - production
+      - down-net
 
 volumes:
   mysql_data:
-    driver: local
+  app_data:
+  app_downloads:
+  app_temp:
 
 networks:
-  downloader-network:
-    driver: bridge 
+  down-net:
+    driver: bridge
